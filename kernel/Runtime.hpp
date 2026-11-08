@@ -100,9 +100,6 @@ public:
                 scope.finish("<ok>Loaded</>");
             }
             
-            if (benchMode) {}
-            dlLoader.load("Lattice", ".bench");
-            
             const std::vector<StartupBranch> startupBranches = build(config);
 
             { // стартовые данные после сборки всех веток
