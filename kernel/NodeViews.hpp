@@ -505,6 +505,24 @@ public:
         return Lattice::Selection<T>{std::move(result)};
     }
 
+    /// Every child of this branch providing T — built here, by the configuration or later — is a candidate of
+    /// role T in this branch's scope: focus points below choose among them, other branches do not see them.
+    template<class T>
+    void candidates() {
+        check();
+        const auto api = Lattice::detail::ensureObject<T>(nodeSystem_.blueprints);
+        const auto scope = nodeSystem_.context.createScope(id_);
+        const auto role = nodeSystem_.context.role(Lattice::typeKey<T>());
+        nodeSystem_.context.collect(scope, role, api);
+        for (const auto child : nodeSystem_.registry.children(id_)) {
+            const auto& node = nodeSystem_.registry.require(child);
+            if (node.kind == Lattice::NodeKind::Object && node.state == Lattice::NodeState::Active &&
+                nodeSystem_.blueprints.isA(node.bp, api))
+                nodeSystem_.context.addCandidate(scope, role, child);
+        }
+        nodeSystem_.choices.offer(scope, role);
+    }
+
     template<class T, class... APIs, class... Args>
     Lattice::ObjectBuild<T> emplaceShared(std::string_view instance, Args&&... args) {
         check();

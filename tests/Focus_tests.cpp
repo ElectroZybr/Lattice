@@ -164,4 +164,27 @@ TEST(Focus_FailedRebuildDoesNotRestoreOldBranch, RuntimeFixture) {
     REQUIRE(nodes.registry.find("consumer", fixture.root, type) == InvalidNodeId);
     REQUIRE(nodes.registry.get(cpu.id()));
 }
+
+TEST(Focus_BranchCollectsItsChildrenAsCandidates, RuntimeFixture,
+    "Ветка с candidates<T>() делает кандидатами своих детей T — из compose, из каталога и появившихся позже; другие ветки их не видят.") {
+    auto& nodes = fixture.run_ctx.nodes;
+    auto root = fixture.build(fixture.root);
+    auto scene = root.branch("scene");
+    scene.candidates<FocusDevice>();
+    auto front = scene.emplace<FocusDevice>("front", 1);
+    auto view = scene.branch("view");
+    auto camera = view.focus<FocusDevice>();
+    REQUIRE(camera.ref().get() == front.get(), "the only child of the branch resolves");
+    auto other = root.branch("other");
+    other.emplace<FocusDevice>("elsewhere", 7);
+    REQUIRE(rejectsFocus([&] { other.focus<FocusDevice>().ref(); }), "another branch does not see them");
+
+    const auto device = nodes.blueprints.addImplementation(
+        implementation<FocusDevice, +[](NodeBuild& node) { return node.construct<FocusDevice>(2); }>("Device"), "Scene");
+    const auto top = nodes.builder.add(scene.id(), device, "top");
+    camera.set(Ref<FocusDevice>{static_cast<FocusDevice*>(nodes.factory.resolve(top, nodes.blueprints.id<FocusDevice>())),
+                                &nodes, top, nodes.registry.generation(top)});
+    REQUIRE(camera.ref()->value == 2, "a part built from the catalog is a candidate too");
+    REQUIRE(nodes.exports.find(scene.id(), "focusDevice") != InvalidExportId, "two candidates: a choice on the branch");
+}
 }

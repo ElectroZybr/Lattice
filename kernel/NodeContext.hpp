@@ -26,10 +26,17 @@ struct ContextEntry {
     std::vector<NodeId> candidates;
 };
 
+struct ContextCollection {
+    RoleId role = InvalidRoleId;
+    BlueprintId api = InvalidBlueprintId;
+};
+
 struct ContextScope {
     NodeId owner = InvalidNodeId;
     BlueprintId type = InvalidBlueprintId;
     std::vector<ContextEntry> roles;
+    /// Children of the owner providing `api` are candidates of `role` here, however they are built.
+    std::vector<ContextCollection> collected;
 };
 
 using ContextRegistry = ObjectRegistry<ContextScope, ContextScopeId, NodeId>;
@@ -86,6 +93,8 @@ public:
     void addCandidate(ContextScopeId scope, RoleId role, NodeId target);
     void removeCandidate(ContextScopeId scope, RoleId role, NodeId target);
     void removeTarget(NodeId target);
+    /// Children of the scope's owner providing `api` become candidates of `role` in it as they are created.
+    void collect(ContextScopeId scope, RoleId role, BlueprintId api);
 
     /**
      * Explicit focus/selection is separate from candidates. set() accepts only a

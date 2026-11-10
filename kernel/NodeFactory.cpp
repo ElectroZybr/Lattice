@@ -61,6 +61,15 @@ NodeId NodeFactory::createNode(
         nodeSystem_.choices.offer(scope, role);
     }
 
+    // A branch that collects a role makes every such child its candidate, parts too.
+    if (kind == NodeKind::Object && parent != InvalidNodeId && bp != InvalidBlueprintId)
+        if (const ContextScopeId scope = nodeSystem_.context.findScope(parent); scope != InvalidContextScopeId)
+            for (const auto& collected : nodeSystem_.context.scope(scope)->collected)
+                if (nodeSystem_.blueprints.isA(bp, collected.api)) {
+                    nodeSystem_.context.addCandidate(scope, collected.role, id);
+                    nodeSystem_.choices.offer(scope, collected.role);
+                }
+
     std::string label;
     
     if (bp != InvalidBlueprintId) 

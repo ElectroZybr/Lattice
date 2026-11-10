@@ -150,6 +150,12 @@ void NodeContext::addCandidate(ContextScopeId scopeId, RoleId roleId, NodeId tar
     }
 }
 
+void NodeContext::collect(ContextScopeId scopeId, RoleId roleId, BlueprintId api) {
+    auto& collected = scopes_.require(scopeId).collected;
+    if (std::ranges::find(collected, roleId, &ContextCollection::role) == collected.end())
+        collected.push_back({roleId, api});
+}
+
 void NodeContext::removeCandidate(ContextScopeId scopeId, RoleId roleId, NodeId target) {
     auto& scope = scopes_.require(scopeId);
 
