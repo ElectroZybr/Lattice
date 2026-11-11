@@ -155,7 +155,8 @@ public:
     }
 
     /// Link an export to another one of the same kind by name: an export of its own node, a path from the
-    /// tree's root (`/Graphics/main/rebuild`) or a name Context resolves from its node.
+    /// tree's root (`/Graphics/main/rebuild`; a segment is a node's name, or as the tree shows it: the type of a
+    /// nameless node — `/Theme/palette/acc` —, `Type:name`) or a name Context resolves from its node.
     Lattice::ParamResult link(Lattice::ExportId id, std::string_view name) const {
         const Lattice::Export* entry = nodeSystem_->exports.get(id);
         if (!entry || entry->owner == Lattice::InvalidNodeId)
@@ -346,7 +347,7 @@ private:
                 const std::string_view segment = name.substr(begin, end - begin);
                 const auto children = nodeSystem_->registry.children(node);
                 const auto child = std::ranges::find_if(children, [&](Lattice::NodeId id) {
-                    return nodeSystem_->registry.require(id).name == segment;
+                    return nodeSystem_->registry.require(id).name == segment || pathSegment(id) == segment;
                 });
                 if (child == children.end()) return Lattice::InvalidExportId;
                 node = *child;
@@ -367,11 +368,22 @@ private:
         return resolution ? nodeSystem_->exports.find(resolution.target, name) : Lattice::InvalidExportId;
     }
 
+    /// A node in a path as the tree shows it (`NodeOps::stringPath`): its name, the short name of its type when it has
+    /// none (the root of a package), or `Type:name`.
+    std::string pathSegment(Lattice::NodeId id) const {
+        const auto& node = nodeSystem_->registry.require(id);
+        if (node.type() == Lattice::InvalidBlueprintId) return node.name;
+        const auto type = nodeSystem_->blueprints.require(node.type()).shortName();
+        return node.name.empty() ? type : std::format("{}:{}", type, node.name);
+    }
+
     std::string path(Lattice::NodeId node) const {
         std::string result;
         for (; node != Lattice::InvalidNodeId && nodeSystem_->registry.require(node).parent != Lattice::InvalidNodeId;
-             node = nodeSystem_->registry.require(node).parent)
-            result.insert(0, "/" + nodeSystem_->registry.require(node).name);
+             node = nodeSystem_->registry.require(node).parent) {
+            const auto& name = nodeSystem_->registry.require(node).name;
+            result.insert(0, "/" + (name.empty() ? pathSegment(node) : name));
+        }
         return result;
     }
 

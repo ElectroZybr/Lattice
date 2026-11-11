@@ -175,3 +175,31 @@ TEST(ExportLinks_AmbiguousName, RuntimeFixture,
 }
 
 }
+
+namespace Lattice {
+
+namespace {
+void composeLook(NodeBuild root) {
+    auto palette = root.emplace<Palette>("palette");
+    palette.param("bg", palette->bg);
+}
+}
+
+TEST(ExportLinks_PathAsTreeShowsIt, RuntimeFixture,
+    "Путь ссылки принимает сегменты, как их показывает дерево: тип безымянного корня пакета и `Тип:имя`.") {
+    auto& nodes = fixture.run_ctx.nodes;
+    const auto type = fixture.run_ctx.blueprints.addComposition("Look", composeLook);
+    const auto look = nodes.builder.add(fixture.root, type);
+    REQUIRE(nodes.registry.require(look).name.empty());
+    Palette palette;
+    const ExportId scene = fixture.build(fixture.root).param("scene", palette.scene);
+    ExportsView view{nodes};
+
+    REQUIRE(view.link(scene, "/Look/palette/bg"));
+    REQUIRE(palette.scene == "#1b1b1f");
+    REQUIRE(view.link(scene, "/Look/Palette:palette/bg"));
+    REQUIRE(!view.link(scene, "/Other/palette/bg"));
+    nodes.ops.destroyBranch(look);
+}
+
+}
