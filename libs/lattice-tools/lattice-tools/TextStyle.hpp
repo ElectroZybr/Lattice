@@ -1,10 +1,10 @@
 #pragma once
 
-#include <charconv>
 #include <cstdint>
 #include <format>
 #include <string>
 #include <string_view>
+#include <lattice-tools/Color.hpp>
 #include <lattice-tools/Exception.hpp>
 #include <lattice-tools/Value.hpp>
 
@@ -102,7 +102,7 @@ inline std::string textStyleString(TextStyle style) {
     std::string result;
 
     if (style.color.kind == TextColor::Kind::Rgb)
-        result = std::format("#{:06x}", style.color.value);
+        result = hexColor(style.color.value);
 
     const auto appendFlag = [&](std::string_view flag) {
         if (!result.empty()) result += ' ';
@@ -146,17 +146,11 @@ inline TextStyle parseTextStyle(std::string_view source) {
         }
 
         TextStyle color;
-        if (token.size() == 7 && token.front() == '#') {
-            uint32_t rgb = 0;
-            const auto [end, error] = std::from_chars(
-                token.data() + 1,
-                token.data() + token.size(),
-                rgb,
-                16
-            );
-            if (error != std::errc{} || end != token.data() + token.size())
+        if (token.starts_with('#')) {
+            const auto rgb = token.size() == 7 ? parseHexColor(token) : std::nullopt;
+            if (!rgb)
                 throw Exception<TextStyle>("Invalid RGB color '{}'", token);
-            color = TextStyle::rgb(rgb);
+            color = TextStyle::rgb(*rgb >> 8);
         } else {
             throw Exception<TextStyle>("Unknown style token '{}'", token);
         }

@@ -4,6 +4,7 @@
 
 ## Не выпущено
 
+- **добавлено** `lattice-tools/Color.hpp`: `parseHexColor` (`#rrggbb`, `#rrggbbaa`), `hexColor`, `Rgb` — цвет параметра: `glm::vec3` в памяти, `"#rrggbb"` через `ParamAdapter`, текст разбирается только при записи. `parseTextStyle` разбирает цвет им же.
 - **добавлено** Ссылки экспортов: параметр берёт значение другого (`scene = &bg`), действие переадресует вызов —
   `Exports::link`/`unlink`/`link(id)`, `ExportsView::link(id, name)`, `ParamBuild::follows(name)`; `ExportsView::set`
   разбирает `&имя` и `\&`. `TextTheme::define(name, follows)` — стиль, который по умолчанию берёт другой (`scene` → `bg`):
