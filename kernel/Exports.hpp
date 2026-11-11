@@ -131,9 +131,20 @@ struct Export {
     ExportKind kind = ExportKind::Param;
     /// A param over functions of its source (accessor): the owner's executor is not its.
     bool accessor = false;
+    /// Has a link or exports following it (ExportLink): writes and calls take the slow path only then.
+    bool linked = false;
+    /// A param asking a question (Exports::await) until a value is written.
+    bool awaiting = false;
 };
 
-enum class ParamChange : uint8_t { Set, Reset, Remove };
+/// Set — a write, Link — a link was put (the value is the target's now), Follow — the value came by a link.
+enum class ParamChange : uint8_t { Set, Reset, Remove, Link, Follow };
+
+/// Where an export points: `scene = &bg`. A broken link (its target is gone) keeps the name and the last value.
+struct ExportLink {
+    ExportId target = InvalidExportId;
+    std::string name;
+};
 
 struct ResolvedExport {
     ExportId id = InvalidExportId;
@@ -442,6 +453,15 @@ class Exports {
     std::unordered_set<ExportId> awaiting_;
     std::unordered_map<NodeId, std::unique_ptr<Executor>> executors_;
 
+    /// Links of exports marked `linked`: what one follows (target) and who follows it.
+    struct Links {
+        ExportLink link;
+        std::vector<ExportId> followers;
+        /// A linked action's own call, back when the link ends: its slot calls the target meanwhile.
+        std::function<void(ActionContext&, std::span<const Value>)> own;
+    };
+    std::unordered_map<ExportId, Links> links_;
+
     const Executor* executor(NodeId owner) const {
         const auto it = executors_.find(owner);
         return it == executors_.end() ? nullptr : it->second.get();
@@ -673,6 +693,7 @@ public:
     void await(ExportId id) {
         writable(id);
         awaiting_.insert(id);
+        exports_[id].awaiting = true;
     }
 
     /// Params still waiting for an answer.
@@ -777,11 +798,12 @@ public:
     }
 
     /// Write a param: type, rules, setter, then observers — only when it is accepted.
-    [[gnu::no_stack_protector]] ParamResult set(ExportId id, const Value& value) {
+    [[gnu::no_stack_protector]] LATTICE_ALWAYS_INLINE ParamResult set(ExportId id, const Value& value) {
         const Param& param = writable(id);
+        const bool special = exports_[id].linked | exports_[id].awaiting;
         ParamResult result = param.set(param.object, value);
         if (!result) return result;
-        awaiting_.erase(id);
+        if (special) [[unlikely]] return written(id, value);
         notify(id, ParamChange::Set);
         return result;
     }
@@ -802,6 +824,26 @@ public:
         actions_[exports_[id].slot].invoke(context, arguments);
     }
 
+    /// Point `from` at `to` of the same kind: a param takes its value from now on, an action forwards calls to it.
+    /// A write of its own (set) ends a param's link; the name is what tools show (`&bg`), the target's by default.
+    ParamResult link(ExportId from, ExportId to, std::string_view name = {}) { return connect(from, to, name, true); }
+
+    /// A link the declaration brings (composition): no observer hears it, it is not an edit.
+    ParamResult follow(ExportId from, ExportId to) { return connect(from, to, {}, false); }
+
+    /// End the link of `id`, keeping the value it has: Set to observers, the value is its own now.
+    void unlink(ExportId id) {
+        if (!detach(id)) return;
+        if (exports_[id].kind == ExportKind::Param) notify(id, ParamChange::Set);
+    }
+
+    /// The link of an export, or nullptr.
+    const ExportLink* link(ExportId id) const {
+        if (id >= exports_.size() || !exports_[id].linked) return nullptr;
+        const auto it = links_.find(id);
+        return it == links_.end() || it->second.link.name.empty() ? nullptr : &it->second.link;
+    }
+
     void invoke(ExportId id) {
         ActionContext context;
         invoke(id, context);
@@ -820,6 +862,7 @@ public:
             };
         }
 
+        // A linked action resolves to where its calls go now.
         auto& action = actions_[entry.slot];
 
         return {
@@ -843,6 +886,7 @@ public:
                 --indexLive_;
             }
         const bool parameter = exports_[id].kind == ExportKind::Param;
+        if (exports_[id].linked) forget(id);
         exports_[id].owner = InvalidNodeId;
         if (parameter) params_[exports_[id].slot] = {};
         else actions_[exports_[id].slot] = {};
@@ -872,6 +916,7 @@ public:
 
             const bool parameter = exports_[id].kind == ExportKind::Param;
             awaiting_.erase(id);
+            if (exports_[id].linked) forget(id);
             exports_[id].owner = InvalidNodeId;
             if (parameter) params_[exports_[id].slot] = {};
             else actions_[exports_[id].slot] = {};
@@ -905,6 +950,144 @@ public:
     }
 
 private:
+    [[gnu::cold]] static ParamResult refuseLink(std::string message) {
+        return reject(ParamError::Link, std::move(message));
+    }
+
+    void answered(ExportId id) {
+        if (!std::exchange(exports_[id].awaiting, false)) return;
+        awaiting_.erase(id);
+    }
+
+    bool live(ExportId id) const { return id < exports_.size() && exports_[id].owner != InvalidNodeId; }
+
+    ExportId targetOf(ExportId id) const {
+        if (!exports_[id].linked) return InvalidExportId;
+        const auto it = links_.find(id);
+        return it == links_.end() ? InvalidExportId : it->second.link.target;
+    }
+
+    /// A linked action's own call is back in its slot (link ended or broke).
+    void restore(ExportId id, Links& links) {
+        if (links.own) actions_[exports_[id].slot].invoke = std::move(links.own);
+        links.own = {};
+    }
+
+    /// `id` is neither linked nor followed any more: its flag goes.
+    void tidy(ExportId id) {
+        const auto it = links_.find(id);
+        if (it != links_.end() && it->second.link.name.empty() && it->second.followers.empty()) links_.erase(it);
+        if (!links_.contains(id)) exports_[id].linked = false;
+    }
+
+    /// End what `id` follows, keeping its value; false when it followed nothing.
+    bool detach(ExportId id) {
+        if (id >= exports_.size() || !exports_[id].linked) return false;
+        const auto it = links_.find(id);
+        if (it == links_.end() || it->second.link.name.empty()) return false;
+        const ExportId target = std::exchange(it->second.link, {}).target;
+        restore(id, it->second);
+        if (target != InvalidExportId)
+            if (const auto followed = links_.find(target); followed != links_.end()) {
+                std::erase(followed->second.followers, id);
+                tidy(target);
+            }
+        tidy(id);
+        return true;
+    }
+
+    /// A write of its own to a param that waited for an answer, is linked or followed: the question is answered,
+    /// its link ends, the followers take the value.
+    [[gnu::cold, gnu::noinline]] ParamResult written(ExportId id, const Value& value) {
+        detach(id);
+        answered(id);
+        notify(id, ParamChange::Set);
+        push(id, value);
+        return {};
+    }
+
+    /// The followers of `id` (and theirs) take its new value through their own rules and owner thread.
+    void push(ExportId id, const Value& value) {
+        if (!exports_[id].linked) return;
+        const auto it = links_.find(id);
+        if (it == links_.end()) return;
+        const auto followers = it->second.followers;  // an observer may relink meanwhile
+        for (const ExportId follower : followers) {
+            if (!live(follower)) continue;
+            const Param& param = params_[exports_[follower].slot];
+            if (const auto result = param.set(param.object, value); !result) {
+                Logger::warning("Exports", "'{}' does not take the value of '{}' it follows: {}", exports_[follower].name,
+                                exports_[id].name, result.rejection().message);
+                continue;
+            }
+            answered(follower);
+            notify(follower, ParamChange::Follow);
+            push(follower, value);
+        }
+    }
+
+    [[gnu::cold]] static bool sameArguments(const Action& a, const Action& b) {
+        if (a.requiredArguments != b.requiredArguments || a.argumentTypes.size() != b.argumentTypes.size()) return false;
+        for (size_t i = 0; i < a.argumentTypes.size(); ++i)
+            if (a.argumentTypes[i].index() != b.argumentTypes[i].index()) return false;
+        return true;
+    }
+
+    ParamResult connect(ExportId from, ExportId to, std::string_view name, bool announce) {
+        if (!live(from) || !live(to)) return refuseLink(std::format("no export #{}", live(from) ? to : from));
+        const auto& source = exports_[from];
+        const auto& target = exports_[to];
+        if (source.kind != target.kind)
+            return refuseLink(std::format("'{}' and '{}' are not of one kind", source.name, target.name));
+        for (ExportId at = to; at != InvalidExportId; at = targetOf(at))
+            if (at == from) return refuseLink(std::format("'{}' would follow itself", source.name));
+
+        Value value;
+        if (source.kind == ExportKind::Param) {
+            writable(from);
+            value = this->value(to);
+            if (const Value own = this->value(from); own.index() != value.index())
+                return refuseLink(std::format("'{}' is {}, '{}' is {}", source.name, detail::valueKind(own),
+                                              target.name, detail::valueKind(value)));
+            const Param& param = params_[source.slot];
+            if (auto result = param.set(param.object, value); !result) return result;
+        } else if (!sameArguments(actions_[source.slot], actions_[target.slot])) {
+            return refuseLink(std::format("'{}' and '{}' take other arguments", source.name, target.name));
+        }
+
+        detach(from);
+        auto& links = links_[from];
+        links.link = {to, std::string(name.empty() ? std::string_view{target.name} : name)};
+        if (source.kind == ExportKind::Action)  // calls go to the target with no check on the way of other calls
+            links.own = std::exchange(actions_[source.slot].invoke,
+                [this, to](ActionContext& context, std::span<const Value> arguments) { invoke(to, context, arguments); });
+        links_[to].followers.push_back(from);
+        exports_[from].linked = exports_[to].linked = true;
+        if (source.kind == ExportKind::Param) {
+            answered(from);
+            if (announce) notify(from, ParamChange::Link);
+            push(from, value);
+        }
+        return {};
+    }
+
+    /// `id` goes: it no longer follows anything, and those following it keep their last value with a broken link.
+    [[gnu::cold, gnu::noinline]] void forget(ExportId id) {
+        detach(id);
+        const auto it = links_.find(id);
+        if (it == links_.end()) return;
+        for (const ExportId follower : it->second.followers)
+            if (const auto followed = links_.find(follower); followed != links_.end()) {
+                followed->second.link.target = InvalidExportId;
+                restore(follower, followed->second);
+                if (exports_[follower].owner != exports_[id].owner)  // not when the node goes with its own links
+                    Logger::warning("Exports", "'{}' follows '{}', which is gone: it keeps its last value",
+                                exports_[follower].name, followed->second.link.name);
+            }
+        links_.erase(it);
+        exports_[id].linked = false;
+    }
+
     template<typename>
     static constexpr bool AlwaysFalse = false;
 
@@ -1040,6 +1223,17 @@ public:
     /// Apply a value that passed the rules, or refuse it; runs on the owner's thread.
     ParamBuild& setter(std::function<ParamResult(const T&)> apply) {
         typed().setter = std::move(apply);
+        return *this;
+    }
+
+    /// Follow another param of the same node by default (`scene = &bg`) until a value of its own is written.
+    ParamBuild& follows(std::string_view name) {
+        const Export* self = exports_->get(id_);
+        const ExportId target = exports_->find(self->owner, name);
+        if (target == InvalidExportId)
+            throw Exception<ParamBuild>("'{}' follows '{}', which the node does not export", self->name, name);
+        if (auto result = exports_->follow(id_, target); !result)
+            throw Exception<ParamBuild>("'{}' cannot follow '{}': {}", self->name, name, result.rejection().message);
         return *this;
     }
 };

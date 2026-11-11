@@ -143,8 +143,36 @@ public:
     ExportsView() = default;
     explicit ExportsView(Lattice::NodeSystem& nodeSystem) : nodeSystem_(&nodeSystem) {}
 
+    /// A write as tools give it: a string `&name` links the param to another export, `\&` is a literal ampersand.
     Lattice::ParamResult set(const Lattice::ResolvedExport& target, const Lattice::Value& value) const {
+        if (const auto* text = std::get_if<Lattice::StringPtr>(&static_cast<const Lattice::Value::variant&>(value));
+            text && *text && !(*text)->empty()) {
+            const std::string_view written = **text;
+            if (written.front() == '&') return link(target.id, written.substr(1));
+            if (written.starts_with("\\&")) return nodeSystem_->exports.set(target.id, Lattice::Value{std::string(written.substr(1))});
+        }
         return nodeSystem_->exports.set(target.id, value);
+    }
+
+    /// Link an export to another one of the same kind by name: an export of its own node, a path from the
+    /// tree's root (`/Graphics/main/rebuild`) or a name Context resolves from its node.
+    Lattice::ParamResult link(Lattice::ExportId id, std::string_view name) const {
+        const Lattice::Export* entry = nodeSystem_->exports.get(id);
+        if (!entry || entry->owner == Lattice::InvalidNodeId)
+            return Lattice::reject(Lattice::ParamError::Link, std::format("no export #{}", id));
+        std::vector<std::string> candidates;
+        const Lattice::ExportId target = findLinked(entry->owner, name, candidates);
+        if (!candidates.empty())
+            return Lattice::reject(Lattice::ParamError::Link,
+                std::format("'{}' is ambiguous from '{}': choose a path", name, entry->name), 0, 0, std::move(candidates));
+        if (target == Lattice::InvalidExportId)
+            return Lattice::reject(Lattice::ParamError::Link, std::format("no export '{}' seen from '{}'", name, entry->name));
+        return nodeSystem_->exports.link(id, target, name);
+    }
+
+    /// The link of an export (target and name; a broken one has no target), or nullptr.
+    const Lattice::ExportLink* link(Lattice::ExportId id) const {
+        return nodeSystem_->exports.link(id);
     }
 
     /// Choices that pending branches wait for: write `param` to make one.
@@ -306,6 +334,47 @@ public:
     }
 
 private:
+    /// The export a link names; an ambiguous name leaves the paths of its candidates.
+    Lattice::ExportId findLinked(Lattice::NodeId owner, std::string_view name, std::vector<std::string>& candidates) const {
+        if (name.starts_with('/')) {
+            Lattice::NodeId node = owner;
+            while (nodeSystem_->registry.require(node).parent != Lattice::InvalidNodeId)
+                node = nodeSystem_->registry.require(node).parent;
+            const size_t last = name.rfind('/');
+            for (size_t begin = 1; begin < last;) {
+                const size_t end = name.find('/', begin);
+                const std::string_view segment = name.substr(begin, end - begin);
+                const auto children = nodeSystem_->registry.children(node);
+                const auto child = std::ranges::find_if(children, [&](Lattice::NodeId id) {
+                    return nodeSystem_->registry.require(id).name == segment;
+                });
+                if (child == children.end()) return Lattice::InvalidExportId;
+                node = *child;
+                begin = end + 1;
+            }
+            return nodeSystem_->exports.find(node, name.substr(last + 1));
+        }
+        if (const Lattice::ExportId own = nodeSystem_->exports.find(owner, name); own != Lattice::InvalidExportId)
+            return own;
+        const Lattice::RoleId role = nodeSystem_->context.findRole(name);
+        if (role == Lattice::InvalidRoleId) return Lattice::InvalidExportId;
+        const auto scope = nodeSystem_->context.nearestScope(owner);
+        const Lattice::ContextResolution resolution = scope == Lattice::InvalidContextScopeId
+            ? nodeSystem_->context.resolveInfo(role)
+            : nodeSystem_->context.resolveInfo(scope, role);
+        if (resolution.state == Lattice::ContextResolutionState::Ambiguous)
+            for (const Lattice::NodeId candidate : resolution.candidates) candidates.push_back(path(candidate) + "/" + std::string(name));
+        return resolution ? nodeSystem_->exports.find(resolution.target, name) : Lattice::InvalidExportId;
+    }
+
+    std::string path(Lattice::NodeId node) const {
+        std::string result;
+        for (; node != Lattice::InvalidNodeId && nodeSystem_->registry.require(node).parent != Lattice::InvalidNodeId;
+             node = nodeSystem_->registry.require(node).parent)
+            result.insert(0, "/" + nodeSystem_->registry.require(node).name);
+        return result;
+    }
+
     Lattice::ResolvedExport resolveOwner(
         Lattice::RoleId role,
         Lattice::NodeId owner

@@ -16,3 +16,12 @@
 #else
 #define LATTICE_NO_UNIQUE_ADDRESS [[no_unique_address]]
 #endif
+
+// A hot path that must stay inlined in its callers whatever its size.
+#if defined(_MSC_VER)
+#define LATTICE_ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define LATTICE_ALWAYS_INLINE [[gnu::always_inline]] inline
+#else
+#define LATTICE_ALWAYS_INLINE inline
+#endif

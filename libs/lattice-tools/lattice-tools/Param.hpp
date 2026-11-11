@@ -17,7 +17,8 @@ enum class ParamError : uint8_t {
     Range,   // outside [min, max]
     Choice,  // not one of the choices
     Length,  // longer than maxLength
-    Invalid  // refused by the param's own setter
+    Invalid, // refused by the param's own setter
+    Link     // a link to another export refused: no such export, another kind or type, a loop
 };
 
 /// Why a write was refused: tools show it the same way (CLI, GUI, configuration).

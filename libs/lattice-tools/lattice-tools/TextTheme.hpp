@@ -19,6 +19,8 @@ public:
     struct Entry {
         std::string name;
         TextStyle style;
+        /// The style this one takes by default (`scene` → `bg`): a tool exposing the palette links them.
+        std::string follows;
     };
 
     StyleId add(std::string_view name, TextStyle style) {
@@ -36,6 +38,16 @@ public:
     StyleId define(std::string_view name, TextStyle style) {
         const StyleId id = find(name);
         return id != InvalidTextStyleId ? id : add(name, style);
+    }
+
+    /// A style that is another one until it is given its own (`scene` follows `bg`): the same style now, and the
+    /// link for whoever exposes the palette as params.
+    StyleId define(std::string_view name, std::string_view follows) {
+        if (const StyleId id = find(name); id != InvalidTextStyleId) return id;
+        const TextStyle* followed = findStyle(follows);
+        const StyleId id = add(name, followed ? *followed : TextStyle{});
+        entries_[id].follows = follows;
+        return id;
     }
 
     StyleId find(std::string_view name) const {

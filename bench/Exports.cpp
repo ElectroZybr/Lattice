@@ -2,6 +2,8 @@
 // Set*: N writes of one float param — through Exports::set, the raw resolved setter, an
 // executor on the caller's thread (dispatch cost alone) and an owner thread (a real queue);
 // plain, with a range, refused by the range, through an own setter.
+// Invoke*: N calls of an action with one number argument — through Exports::invoke, plain and on an executor
+// on the caller's thread.
 // Register: N params in Exports alone, the heap they take (Heap.bytes / N — bytes per param);
 // RegisterNodes: N params as nodes declare them (8 common names a node, Context included).
 #include <condition_variable>
@@ -27,6 +29,9 @@ namespace {
 
 struct Owner {
     float value = 0.0f;
+
+    double sum = 0;
+    void add(double x) { sum += x; }
 
     ParamResult setValue(const float& next) {
         value = next;
@@ -154,6 +159,34 @@ double getAll(ParamFixture<R>& f) {
     return sum;
 }
 
+/// One action of an object, `add(number)`.
+template<Route R>
+struct ActionFixture : Fixture {
+    static constexpr bool Reuse = true;
+
+    RuntimeFixture runtime;
+    size_t n;
+    ExportId id = InvalidExportId;
+
+    explicit ActionFixture(size_t n) : n(n) {
+        auto root = runtime.build(runtime.root);
+        auto owner = root.template emplace<Owner>("owner");
+        if constexpr (R == Route::Inline)
+            owner.executeOn(root.template emplace<InlineQueue>("queue"));
+        id = owner.action("add", &Owner::add, {"x"});
+    }
+};
+
+template<Route R>
+void invokeAll(ActionFixture<R>& f) {
+    auto& exports = f.runtime.run_ctx.nodes.exports;
+    ActionContext context;
+    for (size_t i = 0; i < f.n; ++i) {
+        const Value argument{static_cast<double>(i % 7)};
+        exports.invoke(f.id, context, std::span{&argument, 1});
+    }
+}
+
 /// A fresh node per iteration and the names of N params, ready before the measured part.
 struct RegisterFixture : Fixture {
     size_t n;
@@ -226,6 +259,14 @@ BENCH_GROUPED(Exports, SetRawThread, ParamFixture<Route::Thread>, "resolved.set 
 
 BENCH_GROUPED(Exports, GetDirect, ParamFixture<Route::Direct>, "Exports::value, no executor") {
     bench.measure<ParamFixture<Route::Direct>>(getAll<Route::Direct>);
+}
+
+BENCH_GROUPED(Exports, Invoke, ActionFixture<Route::Direct>, "Exports::invoke, one argument, no executor") {
+    bench.measure<ActionFixture<Route::Direct>>(invokeAll<Route::Direct>);
+}
+
+BENCH_GROUPED(Exports, InvokeInline, ActionFixture<Route::Inline>, "Exports::invoke through an executor on the caller's thread") {
+    bench.measure<ActionFixture<Route::Inline>>(invokeAll<Route::Inline>);
 }
 
 BENCH_GROUPED(Exports, Register, RegisterFixture, "N float params in Exports; Heap.bytes / N per param") {
