@@ -31,6 +31,13 @@ public:
         return id;
     }
 
+    /// A style a module brings into the palette: the first definition of a name wins. A module defines its colors
+    /// when its library loads, so they are in the palette before anything exposes or overrides it.
+    StyleId define(std::string_view name, TextStyle style) {
+        const StyleId id = find(name);
+        return id != InvalidTextStyleId ? id : add(name, style);
+    }
+
     StyleId find(std::string_view name) const {
         return style_names_.find(name);
     }
@@ -58,7 +65,10 @@ public:
 
     static TextTheme defaults() {
         TextTheme theme;
+        // One palette for the console and graphical interfaces: `bg` and `acc` are theirs.
+        theme.add("bg",  TextStyle::rgb(0x1b1b1f));
         theme.add("light", TextStyle::rgb(0xE6EDF3));
+        theme.add("acc", TextStyle::rgb(0x42b883));
         theme.add("h",   TextStyle::Bold | TextStyle::rgb(0x7aa2f7));
         theme.add("h2",  TextStyle::Bold | TextStyle::rgb(0x4f7cff));
         theme.add("a",   TextStyle::rgb(0xbb9af7));
@@ -67,12 +77,12 @@ public:
         theme.add("wrn", TextStyle::rgb(0xffff55));
         theme.add("mut", TextStyle::rgb(0x999999));
         theme.add("mut2",TextStyle::Dim | TextStyle::rgb(0xbbbbbb));
-        theme.add("err", TextStyle::rgb(0xDA6A6A));
+        theme.add("err", TextStyle::rgb(0xe35d5d));
         return theme;
     }
 
     /// The process-wide theme used by Logger and formatters; mutable so that runtime
-    /// overrides (CLI theme params) recolor all output. Default visibility keeps one
+    /// overrides (params of the Theme package) recolor all output. Default visibility keeps one
     /// instance across shared libraries built with hidden symbols.
 #if defined(__GNUC__)
     [[gnu::visibility("default")]]

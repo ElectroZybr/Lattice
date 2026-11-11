@@ -44,7 +44,7 @@ TEST(TextFormatter_UsesSystemThemeByDefault, Fixture,
     REQUIRE(TextFormatter("<a>Accent</>").markup() == "<#bb9af7>Accent</>");
     REQUIRE(TextFormatter("<ok>Success</>").markup() == "<#28d08a>Success</>");
     REQUIRE(TextFormatter("<wrn>Warning</>").markup() == "<#ffff55>Warning</>");
-    REQUIRE(TextFormatter("<err>Error</>").markup() == "<#da6a6a>Error</>");
+    REQUIRE(TextFormatter("<err>Error</>").markup() == "<#e35d5d>Error</>");
     REQUIRE(TextFormatter("<mut>Secondary</>").markup() == "<#999999>Secondary</>");
     REQUIRE(TextFormatter("<mut2>Metadata</>").markup() == "<d><#bbbbbb>Metadata<//>");
 }
