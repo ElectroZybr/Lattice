@@ -54,6 +54,39 @@ std::string_view Blueprint::namespaceName() const noexcept {
         : std::string_view(name).substr(0, pos);
 }
 
+bool Blueprints::remove(BlueprintId id) {
+    if (!get(id))
+        return false;
+
+    for (BlueprintId other = 0; other < size(); ++other) {
+        auto* blueprint = get(other);
+        if (!blueprint || other == id)
+            continue;
+        for (size_t i = blueprint->bases.size(); i-- > 0;) {
+            if (blueprint->bases[i] != id)
+                continue;
+            blueprint->bases.erase(blueprint->bases.begin() + static_cast<std::ptrdiff_t>(i));
+            if (i < blueprint->upcasts.size())
+                blueprint->upcasts.erase(blueprint->upcasts.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+    }
+
+    Base::destroy(id);
+    ++revision_;
+    return true;
+}
+
+void Blueprints::clearStorage(BlueprintId id) {
+    auto* blueprint = get(id);
+    if (!blueprint)
+        return;
+    blueprint->meta.allocate = nullptr;
+    blueprint->meta.ops = nullptr;
+    blueprint->bases.clear();
+    blueprint->upcasts.clear();
+    ++revision_;
+}
+
 BlueprintId Blueprints::addComposition(std::string_view name, void (*compose)(::NodeBuild),
                                        void (*configure)(::NodeConfigure)) {
     if (!compose)
@@ -85,7 +118,7 @@ BlueprintId Blueprints::addImplementation(const Implementation& implementation, 
     blueprint.meta.composeSlot = compose;
     blueprint.meta.configure = implementation.configure;
     validateName(name);
-    return Base::create(std::move(blueprint), name);
+    return create(std::move(blueprint), name);
 }
 
 std::vector<BlueprintId> Blueprints::implementations(BlueprintId api) const {
@@ -114,7 +147,7 @@ BlueprintId Blueprints::add(std::string_view name, std::initializer_list<Bluepri
         .bases = std::move(uniqueBases)
     };
 
-    return Base::create(std::move(blueprint), std::string(name));
+    return create(std::move(blueprint), std::string(name));
 }
 
 BlueprintId Blueprints::resolveImplementation(

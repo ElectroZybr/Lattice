@@ -7,6 +7,7 @@
 #include <Lattice/kernel/TableExports.hpp>
 #include <Lattice/kernel/NodeHandlers.hpp>
 #include <Lattice/kernel/TreeView.hpp>
+#include <Lattice/kernel/PackagesView.hpp>
 #include <Lattice/kernel/Exports.hpp>
 #include <Lattice/kernel/NodeViews.hpp>
 

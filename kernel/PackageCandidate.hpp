@@ -14,7 +14,7 @@
 #include <Lattice/kernel/Package.hpp>
 
 namespace Lattice {
-    
+
 struct VersionRange {
     std::optional<Version> min;
     std::optional<Version> max;
@@ -47,23 +47,45 @@ struct VersionRange {
     static VersionRange parse(std::string_view str) {
         VersionRange range;
 
-        range.requirement = str;
+        const auto trim = [](std::string_view value) -> std::string_view {
+            while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+                value.remove_prefix(1);
+            while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+                value.remove_suffix(1);
+            return value;
+        };
 
-        if (str.starts_with(">=")) {
-            range.min = parseVersion(str.substr(2));
-        }
-        else if (str.starts_with("<")) {
-            range.max = parseVersion(str.substr(1));
-        }
-        else {
-            // точная версия
-            Version v = parseVersion(str);
-            range.min = v;
+        str = trim(str);
+        range.requirement = std::string(str);
+        if (str.empty() || str == "*")
+            return range;
 
-            Version next = v;
-            next.patch++;
+        size_t pos = 0;
+        while (pos < str.size()) {
+            while (pos < str.size() && (str[pos] == ' ' || str[pos] == '\t' || str[pos] == ','))
+                ++pos;
+            if (pos >= str.size())
+                break;
 
-            range.max = next;
+            size_t end = pos;
+            while (end < str.size() && str[end] != ' ' && str[end] != '\t' && str[end] != ',')
+                ++end;
+
+            const std::string_view token = str.substr(pos, end - pos);
+            pos = end;
+
+            if (token.starts_with(">=")) {
+                range.min = parseVersion(token.substr(2));
+            } else if (token.starts_with("<")) {
+                range.max = parseVersion(token.substr(1));
+            } else {
+                const Version v = parseVersion(token);
+                range.min = v;
+
+                Version next = v;
+                next.patch++;
+                range.max = next;
+            }
         }
 
         return range;
@@ -75,15 +97,32 @@ struct PackageRequirement {
     VersionRange requirement;
 };
 
+struct ImplementationInfo {
+    std::string api;
+    std::string name;
+};
+
 struct PackageManifest {
     std::string id;
     std::string name;
-    Version version;
-    Version kernelApi{};
+    std::string description;
+    std::string author;
+    std::string license;
+    std::string homepage;
+    Version version{};
+    Version kernelApi = Lattice::kernelApi;
 
     std::vector<PackageRequirement> dependencies;
-    /// Names point into the package library: valid while it is loaded.
+    /// Owned names of slot implementations (valid even when no library is loaded).
+    std::vector<ImplementationInfo> providedImplementations;
+    /// Live callbacks from a loaded library; cleared on unload.
     std::vector<Implementation> implementations;
+
+    /// Library file name or relative path declared in package.toml (empty for data-only packages).
+    std::filesystem::path libraryFile;
+    bool hasComposition = false;
+    bool defaultEnabled = true;
+    bool fromManifestFile = false;
 };
 
 enum class LoadStatus {
@@ -96,17 +135,53 @@ enum class LoadStatus {
     // loading
     Queued,
     Loaded,
-    Failed
+    Failed,
+    // package management
+    Disabled,
+    Unloading
+};
+
+inline constexpr std::string_view loadStatusName(LoadStatus status) noexcept {
+    switch (status) {
+        case LoadStatus::NonChecked: return "non_checked";
+        case LoadStatus::Valid: return "valid";
+        case LoadStatus::MissingDependency: return "missing_dependency";
+        case LoadStatus::IncompatibleVersion: return "incompatible_version";
+        case LoadStatus::DependencyCycle: return "dependency_cycle";
+        case LoadStatus::Queued: return "queued";
+        case LoadStatus::Loaded: return "loaded";
+        case LoadStatus::Failed: return "failed";
+        case LoadStatus::Disabled: return "disabled";
+        case LoadStatus::Unloading: return "unloading";
+    }
+    return "unknown";
+}
+
+struct PackageDiagnostic {
+    LoadStatus code = LoadStatus::NonChecked;
+    std::string target;
+    std::string message;
 };
 
 using PackageComposeFn = void(*)(::NodeBuild);
 using PackageConfigureFn = void(*)(::NodeConfigure);
 
 struct PackageCandidate {
+    /// Root directory of the package.
     std::filesystem::path path;
     PackageManifest manifest;
     LoadStatus status = LoadStatus::NonChecked;
     DynamicLibrary* library = nullptr;
     std::vector<std::string> providedAPIs;
+
+    /// Resolved native library path (empty for data-only packages).
+    std::filesystem::path libraryPath;
+    PackageDiagnostic diagnostic;
+    bool enabled = true;
+    BlueprintId compositionBlueprint = InvalidBlueprintId;
+    std::vector<BlueprintId> implementationBlueprints;
+    /// Slots whose implementation belonged to this package and is retiring during unload.
+    std::vector<NodeId> retiringSlots;
 };
-}
+
+} // namespace Lattice

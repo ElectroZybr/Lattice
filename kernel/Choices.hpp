@@ -92,7 +92,7 @@ class LT_API Choices {
     std::vector<std::unique_ptr<Pending>> pending_;
     std::vector<Preselection> preselected_;
     bool retry_ = false;
-    size_t blueprints_ = 0;
+    uint64_t blueprintsRevision_ = 0;
 
     void preselect(NodeId owner, std::string_view name, ExportId param);
     void retryPending();
@@ -132,6 +132,8 @@ public:
     /// Retry replacements asked for while their slots retired, compose pending branches
     /// whose choice may have been made, then fill().
     void maintain();
+    /// Clear pending replacements and deferred compositions referencing a removed blueprint.
+    void onBlueprintRemoved(BlueprintId id);
 
     /// Throw ChoiceRequired for an empty slot (an error when its API has no implementation).
     [[noreturn]] void requireSlot(NodeId slot);

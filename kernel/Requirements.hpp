@@ -38,6 +38,7 @@ LT_API std::vector<std::string> uniqueList(std::string_view name, const Blueprin
 LT_API std::vector<std::string> printUniqueList(std::string_view name, const Blueprints& blueprints);
 LT_API void printCompositionTree(std::string_view name, const Blueprints& blueprints);
 LT_API void recordPackageCatalog(PackageCatalog catalog);
+LT_API void removePackageCatalog(std::string_view packageId);
 
 inline constexpr std::string_view tag = "Requirements";
 

@@ -9,9 +9,19 @@
 #include <Lattice/kernel/NodeViews.hpp>
 #include <Lattice/kernel/NodeContext.hpp>
 #include <Lattice/kernel/Blueprints.hpp>
+#include <Lattice/kernel/PackageManager.hpp>
 #include <lattice-logger/Logger.hpp>
 
 namespace Lattice {
+
+void NodeOps::bindObjectOps(NodeId id, const BlueprintOps* ops) {
+    if (lifecycle_.size() <= id) lifecycle_.resize(id + 1);
+    lifecycle_[id].ops = ops;
+}
+
+const BlueprintOps* NodeOps::objectOps(NodeId id) const noexcept {
+    return id < lifecycle_.size() ? lifecycle_[id].ops : nullptr;
+}
 
 void NodeOps::bindService(NodeId id, std::unique_ptr<ServiceRunner> execution) {
     const auto& node = nodeSystem_.registry.require(id);
@@ -358,6 +368,8 @@ void NodeOps::maintain() {
     // Before destruction: configured objects drop retiring nodes while they still live.
     reconfigure();
     collectRetired();
+    if (nodeSystem_.packages)
+        nodeSystem_.packages->finishUnloads();
     // Slots: replacements whose old implementation has gone, single implementations.
     nodeSystem_.choices.maintain();
     reconfigure();
@@ -556,7 +568,8 @@ void NodeOps::clearContents(NodeId id) {
     nodeSystem_.exports.settle(id);
 
     if (object.ptr) {
-        const auto ops = nodeSystem_.blueprints.require(object.bp).meta.ops;
+        const auto* ops = objectOps(id);
+        if (!ops) ops = nodeSystem_.blueprints.require(object.bp).meta.ops;
 
         if (ops) {
             if (object.constructed && ops->destroy)

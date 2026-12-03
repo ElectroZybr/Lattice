@@ -230,12 +230,23 @@ void Choices::fill() {
     for (const NodeId slot : waiting) fill(slot);
 }
 
+void Choices::onBlueprintRemoved(BlueprintId id) {
+    if (id == InvalidBlueprintId) return;
+    for (auto& point : slots_)
+        if (point->wanted == id) point->wanted = InvalidBlueprintId;
+    std::erase_if(pending_, [&](const auto& entry) {
+        if (entry->implementation != id) return false;
+        if (entry->placeholder != InvalidExportId) nodes_.exports.drop(entry->placeholder);
+        return true;
+    });
+}
+
 void Choices::maintain() {
     if (!pending_.empty() && (retry_ || !nodes_.context.changedRoles().empty() ||
-                              nodes_.blueprints.size() != blueprints_))
+                              nodes_.blueprints.revision() != blueprintsRevision_))
         retryPending();
     retry_ = false;
-    blueprints_ = nodes_.blueprints.size();
+    blueprintsRevision_ = nodes_.blueprints.revision();
     std::vector<std::pair<NodeId, BlueprintId>> retries;
     for (const auto& point : slots_)
         if (alive(*point) && point->wanted != InvalidBlueprintId) retries.emplace_back(point->slot, point->wanted);

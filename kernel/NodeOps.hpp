@@ -13,6 +13,7 @@
 
 namespace Lattice {
 
+struct BlueprintOps;
 class NodeSystem;
 
 class LT_API NodeOps {
@@ -30,6 +31,8 @@ public:
     void onMaintain(NodeId id, std::function<void(void*)> callback);
     void readyToDestroy(NodeId id, std::function<bool(const void*)> callback);
     void bindService(NodeId id, std::unique_ptr<ServiceRunner> service);
+    void bindObjectOps(NodeId id, const BlueprintOps* ops);
+    const BlueprintOps* objectOps(NodeId id) const noexcept;
     ServiceRunner* service(NodeId id) const;
     std::vector<NodeId> services(NodeId root) const;
     /// The node shows `status`, owned by its object: they live and go together.
@@ -42,6 +45,8 @@ public:
     uint64_t observeStatus(std::function<void(NodeId, const Status::Snapshot&)> callback);
     void unobserveStatus(uint64_t token);
     void maintain();
+    /// True while object onMaintain callbacks are running (unsafe to dlclose a package from inside).
+    bool maintainingObjects() const noexcept { return maintainingObjects_; }
 
     /// Something was built: called at the end of a build and of maintain, outside any
     /// composition, when there are nodes or exports newer than at the previous call (a slot
@@ -91,6 +96,7 @@ private:
         std::function<void(void*)> maintain;
         std::function<bool(const void*)> ready;
         std::unique_ptr<ServiceRunner> service;
+        const BlueprintOps* ops = nullptr;
         const Status* status = nullptr;
         uint64_t reportedChanges = 0;
         bool retireCalled = false;

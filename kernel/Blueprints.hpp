@@ -47,6 +47,25 @@ class LT_API Blueprints : public ObjectRegistry<Blueprint, BlueprintId, std::str
     using Base = ObjectRegistry<Blueprint, BlueprintId, std::string>;
 
 public:
+    BlueprintId create(Blueprint blueprint) {
+        ++revision_;
+        return Base::create(std::move(blueprint));
+    }
+
+    BlueprintId create(Blueprint blueprint, std::optional<std::string> key, bool overwrite = false) {
+        ++revision_;
+        return Base::create(std::move(blueprint), std::move(key), overwrite);
+    }
+
+    /// Monotonically increases on blueprint creation, removal, or storage reset.
+    uint64_t revision() const noexcept { return revision_; }
+
+    /// Remove a blueprint from the registry and strip references to it from bases.
+    bool remove(BlueprintId id);
+
+    /// Drop object allocation/destruction hooks pointing into a soon-unloaded library.
+    void clearStorage(BlueprintId id);
+
     BlueprintId addComposition(std::string_view name, void (*compose)(::NodeBuild),
         void (*configure)(::NodeConfigure) = nullptr);
 
@@ -97,6 +116,7 @@ public:
 
 private:
     static void validateName(std::string_view name);
+    uint64_t revision_ = 0;
 };
 
 }

@@ -79,6 +79,10 @@ inline constexpr size_t maxPackageDependencies = 16;
 struct Package {
     std::string_view id;
     std::string_view name{};
+    std::string_view description{};
+    std::string_view author{};
+    std::string_view license{};
+    std::string_view homepage{};
     Version version{};
     PackageDependency dependencies[maxPackageDependencies]{};
     Version kernelApi = Lattice::kernelApi;

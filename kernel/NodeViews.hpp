@@ -20,6 +20,7 @@
 #include <Lattice/kernel/Visibility.hpp>
 #include <Lattice/kernel/ServiceAPI.hpp>
 #include <Lattice/kernel/StatusView.hpp>
+#include <Lattice/kernel/PackagesView.hpp>
 
 
 // global types
@@ -516,7 +517,7 @@ public:
                         Lattice::detail::compositionArgument(
                             std::forward<decltype(values)>(values), context.runtime, consumer)...);
                 }, std::move(context.values));
-            }, &context);
+            }, &context, Lattice::detail::objectOps<T>());
         return Lattice::ObjectBuild<T>{Lattice::detail::reference<T>(nodeSystem_, id_)};
     }
 
@@ -546,7 +547,7 @@ public:
                         Lattice::detail::compositionArgument(
                             std::forward<decltype(values)>(values), context.runtime, consumer)...);
                 }, std::move(context.values));
-            }, &context);
+            }, &context, Lattice::detail::objectOps<T>());
         return Lattice::ObjectBuild<T>{Ref<T>{static_cast<T*>(nodeSystem_.factory.resolve(node, type)),
             &nodeSystem_, node, nodeSystem_.registry.generation(node)}};
     }
@@ -762,6 +763,7 @@ public:
 
     Lattice::TreeView tree() const { check(); return Lattice::TreeView{nodeSystem_}; }
     Lattice::StatusView statuses() const { check(); return Lattice::StatusView{nodeSystem_}; }
+    Lattice::PackagesView packages() const { check(); return Lattice::PackagesView{nodeSystem_, nodeSystem_.packages}; }
     // Runtime views for infrastructure objects (routers, shells); pass to constructors.
     ExportsView exports() const { check(); return ExportsView{nodeSystem_}; }
 

@@ -7,6 +7,19 @@
 
 namespace Lattice::detail {
 
+template<typename T>
+const BlueprintOps* objectOps() noexcept {
+    static const BlueprintOps ops{
+        .destroy = [](void* ptr) {
+            auto* object = static_cast<T*>(ptr);
+            std::destroy_at(object);
+            std::allocator<T>{}.deallocate(object, 1);
+        },
+        .deallocate = [](void* ptr) { std::allocator<T>{}.deallocate(static_cast<T*>(ptr), 1); }
+    };
+    return &ops;
+}
+
 // Plain types have no implicit configure/retire/descriptor conventions.
 template<typename T, typename... Bases>
 BlueprintId ensureObject(Blueprints& blueprints, std::string_view name = typeKey<T>()) {
@@ -28,21 +41,14 @@ BlueprintId ensureObject(Blueprints& blueprints, std::string_view name = typeKey
         (addBase.template operator()<Bases>(), ...);
         return id;
     };
-    static const BlueprintOps ops{
-        .destroy = [](void* ptr) {
-            auto* object = static_cast<T*>(ptr);
-            std::destroy_at(object);
-            std::allocator<T>{}.deallocate(object, 1);
-        },
-        .deallocate = [](void* ptr) { std::allocator<T>{}.deallocate(static_cast<T*>(ptr), 1); }
-    };
+    const BlueprintOps* ops = objectOps<T>();
     const auto allocate = []() -> void* { return std::allocator<T>{}.allocate(1); };
     if (const auto existing = blueprints.find<T>(); existing != InvalidBlueprintId) {
         // A name registered before its type was (the API of an implementation) gets the storage now.
         auto& blueprint = blueprints.require(existing);
         if (!blueprint.meta.allocate) {
             blueprint.meta.allocate = allocate;
-            blueprint.meta.ops = &ops;
+            blueprint.meta.ops = ops;
         }
         return expose(existing);
     }
@@ -54,7 +60,7 @@ BlueprintId ensureObject(Blueprints& blueprints, std::string_view name = typeKey
         return static_cast<Bases*>(static_cast<T*>(ptr));
     }...};
     blueprint.meta.allocate = allocate;
-    blueprint.meta.ops = &ops;
+    blueprint.meta.ops = ops;
     return expose(blueprints.create(std::move(blueprint), std::string(name)));
 }
 

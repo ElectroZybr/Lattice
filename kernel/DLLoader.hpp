@@ -62,6 +62,21 @@ public:
         return nullptr;
     }
 
+    bool unload(const DynamicLibrary* library) {
+        if (!library)
+            return false;
+
+        for (auto it = libraries.begin(); it != libraries.end(); ++it) {
+            if (it->get() != library)
+                continue;
+
+            libraries.erase(it);
+            return true;
+        }
+
+        return false;
+    }
+
     bool unload(std::string_view name) {
         for (auto it = libraries.begin(); it != libraries.end(); ++it) {
             if ((*it)->path.stem() != name)

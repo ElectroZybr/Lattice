@@ -149,4 +149,8 @@ void recordPackageCatalog(PackageCatalog catalog) {
     packageCatalogs().push_back(std::move(catalog));
 }
 
+void removePackageCatalog(std::string_view packageId) {
+    std::erase_if(packageCatalogs(), [&](const PackageCatalog& catalog) { return catalog.packageId == packageId; });
+}
+
 } // namespace Lattice

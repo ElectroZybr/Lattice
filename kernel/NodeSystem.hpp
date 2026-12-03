@@ -13,6 +13,8 @@
 
 namespace Lattice {
 
+class PackageManager;
+
 class LT_API NodeSystem {
 public:
     Blueprints& blueprints;
@@ -25,6 +27,7 @@ public:
     Choices choices;
     NodeOps ops;
     Builder builder;
+    PackageManager* packages = nullptr;
 
     NodeSystem(Blueprints& blueprints)
         : blueprints(blueprints)

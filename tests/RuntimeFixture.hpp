@@ -24,7 +24,8 @@ struct RuntimeFixture : public Fixture {
 
     ~RuntimeFixture() override { run_ctx.nodes.ops.destroyBranch(root); }
 
-    RuntimeFixture() : packageManager(run_ctx.blueprints, dlLoader) {
+    RuntimeFixture() : packageManager(run_ctx.nodes, dlLoader) {
+        run_ctx.nodes.packages = &packageManager;
         root = run_ctx.nodes.factory.folder(InvalidNodeId, "Root");
     }
 

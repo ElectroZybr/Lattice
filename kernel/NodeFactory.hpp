@@ -5,6 +5,7 @@
 
 namespace Lattice {
 
+struct BlueprintOps;
 class NodeSystem;
 template<class> class Slot;
 
@@ -35,10 +36,12 @@ public:
         : nodeSystem_(nodeSystem) {}
 
     NodeId emplace(NodeId parent, BlueprintId type, std::string_view instance,
-                   void (*construct)(void*, NodeId, void*), void* arguments);
+                   void (*construct)(void*, NodeId, void*), void* arguments,
+                   const BlueprintOps* ops = nullptr, bool candidate = true);
 
     void construct(NodeId id, BlueprintId type,
-                   void (*constructor)(void*, NodeId, void*), void* arguments);
+                   void (*constructor)(void*, NodeId, void*), void* arguments,
+                   const BlueprintOps* ops = nullptr);
 
     NodeId folder(NodeId parent, std::string_view name);
 

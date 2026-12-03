@@ -914,7 +914,9 @@ public:
         if (id >= exports_.size() || exports_[id].kind != ExportKind::Action || !actions_[exports_[id].slot].invoke)
             throw Exception<Exports>("Export #{} is not callable", id);
 
-        actions_[exports_[id].slot].invoke(context, arguments);
+        // Copy before invoking: an action may add new nodes/actions and reallocate `actions_`.
+        auto callback = actions_[exports_[id].slot].invoke;
+        callback(context, arguments);
     }
 
     /// Point `from` at `to` of the same kind: a param takes its value from now on, an action forwards calls to it.

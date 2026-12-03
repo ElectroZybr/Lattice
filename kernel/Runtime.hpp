@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <csignal>
@@ -10,6 +11,7 @@
 
 #include <Lattice/kernel/ServiceAPI.hpp>
 #include <Lattice/kernel/Consts.hpp>
+#include <Lattice/kernel/PackageHost.hpp>
 #include <Lattice/kernel/PackageManager.hpp>
 #include <Lattice/kernel/StartupConfig.hpp>
 #include <Lattice/kernel/Requirements.hpp>
@@ -40,12 +42,14 @@ class Runtime {
     NodeId host = InvalidNodeId;
     DLLoader dlLoader;
     PackageManager packageManager;
+    std::unique_ptr<PackageHost> packageHost;
     std::atomic<bool> running{true};
     inline static volatile std::sig_atomic_t interrupted = 0;
     
 public:
-    Runtime() : packageManager(run_ctx.blueprints, dlLoader) {
+    Runtime() : packageManager(run_ctx.nodes, dlLoader) {
         root = run_ctx.nodes.factory.folder(InvalidNodeId, "Root");
+        packageHost = std::make_unique<PackageHost>(run_ctx.nodes, packageManager, root, &host);
 
         ::NodeBuild node{root, run_ctx.nodes};
         node.globalAction("dumpBlueprints", [this] { run_ctx.blueprints.dumpTree(); });
@@ -95,8 +99,12 @@ public:
 
             { // инициализация ядра
                 LogScope scope(tag, "<b>System loading</>");
-                // загрузка пакетов
-                packageManager.load("packages");
+                // обнаружение и загрузка пакетов
+                packageManager.discover("packages");
+                packageHost->sync();
+                packageManager.checkCandidates();
+                packageManager.loadCandidates();
+                packageHost->sync();
                 scope.finish("<ok>Loaded</>");
             }
             
@@ -105,6 +113,9 @@ public:
             { // стартовые данные после сборки всех веток
                 LogScope scope(tag, "<b>System boot</>");
                 loadStartup(startupBranches);
+                packageManager.finishUnloads();
+                run_ctx.nodes.ops.maintain();
+                packageHost->sync();
                 scope.finish("<ok>Boot finished</>");
             }
 
@@ -207,7 +218,22 @@ private:
         if (id == InvalidBlueprintId)
             throw Exception<Runtime>("Unknown blueprint '{}'", blueprint);
 
-        return run_ctx.nodes.builder.add(parent, id, name);
+        const NodeId branch = run_ctx.nodes.builder.add(parent, id, name);
+        if (parent == root) {
+            if (const ExportId load = run_ctx.nodes.exports.find(branch, "load"); load != InvalidExportId) {
+                const ResolvedExport action = run_ctx.nodes.exports.resolve(load);
+                if (action.invoke && action.requiredArguments == 0) {
+                    ActionContext context{branch};
+                    action.invoke(action.object, context, {});
+                }
+            }
+            if (auto* service = branchService(branch)) {
+                service->start();
+                Logger::info(tag, "Started service '{}{}'", blueprint,
+                             name.empty() ? std::string{} : ("." + std::string(name)));
+            }
+        }
+        return branch;
     }
 
     void delChild(
@@ -253,6 +279,15 @@ private:
             );
         }
 
+        if (host != InvalidNodeId && run_ctx.nodes.registry.get(host)) {
+            const auto closure = run_ctx.nodes.ops.collectRemovalClosure(selected);
+            if (std::ranges::find(closure, host) != closure.end())
+                throw Exception<Runtime>(
+                    "Cannot remove '{}': it owns or serves the active host service",
+                    run_ctx.nodes.ops.stringPath(selected)
+                );
+        }
+
         run_ctx.nodes.builder.del(parent, selected);
     }
 
@@ -268,8 +303,14 @@ private:
                 continue;
 
             const BlueprintId blueprint = run_ctx.blueprints.resolve(entry.type);
-            if (blueprint == InvalidBlueprintId)
+            if (blueprint == InvalidBlueprintId) {
+                if (const auto* candidate = packageManager.findCandidate(entry.type);
+                    candidate && !candidate->enabled) {
+                    Logger::warning(tag, "Startup branch '{}' skipped: package is disabled", entry.type);
+                    continue;
+                }
                 throw Exception<Runtime>("Unknown startup blueprint '{}'", entry.type);
+            }
 
             const NodeId node = batch.add(root, blueprint, entry.name);
             branches.push_back({node, entry.type, entry.name, entry.host});
@@ -292,6 +333,10 @@ private:
 
     void startService(const StartupBranch& branch) {
         if (branch.host)
+            return;
+
+        const auto* node = run_ctx.nodes.registry.get(branch.node);
+        if (!node || node->state != NodeState::Active)
             return;
 
         auto* service = branchService(branch.node);

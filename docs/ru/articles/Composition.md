@@ -538,3 +538,22 @@ viewport.addSlot<Controller>("controller");         // единственная 
 от имён, поэтому одинаковых веток может быть сколько угодно.
 
 `obj.onMaintain(callback)` вызывает `callback(T&)` на host в каждом `maintain`, пока объект активен. Hook снимается вместе с lifecycle экземпляра; retiring-узлы не вызываются. Вложенный `maintain` не запускает hooks повторно. Используется CLI для исполнения принятых строк на host.
+
+## Менеджер пакетов
+
+Ядро мыслит **пакетами** (каталогами с `package.toml` и/или библиотекой с `lattice_package`), а не отдельными `.so`:
+
+- **Обнаружение (`discover` / `rescan`)**: если в каталоге пакета есть `package.toml`, метаданные (`id`, `name`, `description`, `author`, `license`, `homepage`, `version`, `kernel_api`, `library`, `enabled`, `[dependencies]`) читаются без `dlopen`; пакет без `library` работает как data-only. При отсутствии `package.toml` метаданные читаются из `lattice_package` временным открытием библиотеки — неактивные и заблокированные пакеты не держат `.so` открытыми. Те же поля `description`, `author`, `license`, `homepage` опционально задаются и в `constinit Lattice::Package`.
+- **Горячая загрузка и выгрузка (`enable` / `unload`)**:
+  - `enable(id, recursive)` проверяет граф зависимостей и при `recursive = true` включает выключенные зависимости в топологическом порядке;
+  - `unload(id, cascade, protectedHost)` проверяет обратные зависимости (`dependents`) и защиту активного `host`-сервиса, отправляет живые ветки пакета в retire, очищает слоты с его реализациями, удаляет его `Blueprints`, сбрасывает указатели хранения осиротевших типов и закрывает динамическую библиотеку (`dlclose`/`FreeLibrary`). Если ветки ещё не готовы к уничтожению или вызов идёт из `onMaintain`, выгрузка безопасно завершается в `NodeOps::maintain()` через `finishUnloads()`.
+- **Инспекция и системный узел `Packages`**:
+  - `root.packages()` возвращает read-only `PackagesView` (`list()`, `info(id)`, `dependents(id)`).
+  - `Runtime` публикует под `Root` узел `Packages` (`PackageHost`) с действиями `list`, `info`, `rescan`, `enable`, `disable` и дочерними узлами `Package:<id>` (статус живости, действие `info` и параметр `enabled`). Поскольку `enabled` — обычный параметр дерева, состояние пакетов участвует в стандартных слоях конфигурации (`config/` → `user/runtime.yaml` → экспорт в TOML) без отдельного механизма хранения. Ветки в дереве по-прежнему создаются и удаляются глобальными `add` / `del` (`add` на корне автоматически вызывает `load` и запускает сервис ветки, `del` защищает активный `host`-сервис).
+
+```cpp
+auto view = root.packages();
+for (const auto& pkg : view.list()) {
+    // pkg.id, pkg.version, pkg.status, pkg.dependencies, pkg.requiredBy, pkg.implementations, pkg.instances
+}
+```

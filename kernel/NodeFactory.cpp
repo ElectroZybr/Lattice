@@ -86,23 +86,25 @@ NodeId NodeFactory::createNode(
 
 NodeId NodeFactory::emplace(
     NodeId parent, BlueprintId type, std::string_view instance,
-    void (*construct)(void*, NodeId, void*), void* arguments
+    void (*construct)(void*, NodeId, void*), void* arguments,
+    const BlueprintOps* ops, bool candidate
 ) {
     const auto meta = nodeSystem_.blueprints.require(type).meta;
-    if (!meta.allocate || !meta.ops || !construct)
+    if (!meta.allocate || !(ops ? ops : meta.ops) || !construct)
         throw Exception<NodeFactory>("Blueprint has no object storage operations");
     if (nodeSystem_.registry.find(instance, parent, type) != InvalidNodeId)
         throw Exception<NodeFactory>("Object '{}' already exists under node #{}", instance, parent);
 
-    const NodeId id = createNode(parent, instance, type, NodeKind::Object);
-    this->construct(id, type, construct, arguments);
+    const NodeId id = createNode(parent, instance, type, NodeKind::Object, NormalIdentity, candidate);
+    this->construct(id, type, construct, arguments, ops);
     return id;
 }
 
 void NodeFactory::construct(NodeId id, BlueprintId type,
-    void (*constructor)(void*, NodeId, void*), void* arguments) {
+    void (*constructor)(void*, NodeId, void*), void* arguments, const BlueprintOps* ops) {
     const auto meta = nodeSystem_.blueprints.require(type).meta;
-    if (!meta.allocate || !meta.ops || !constructor)
+    const BlueprintOps* destroyOps = ops ? ops : meta.ops;
+    if (!meta.allocate || !destroyOps || !constructor)
         throw Exception<NodeFactory>("Blueprint has no object storage operations");
     {
         auto& node = nodeSystem_.registry.require(id);
@@ -119,6 +121,7 @@ void NodeFactory::construct(NodeId id, BlueprintId type,
     }
     try {
         void* storage = meta.allocate();
+        nodeSystem_.ops.bindObjectOps(id, destroyOps);
         nodeSystem_.registry.require(id).object = {
             .ptr = storage, .bp = type, .building = true, .constructed = false
         };
