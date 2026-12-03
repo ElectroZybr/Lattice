@@ -64,6 +64,15 @@ public:
         std::string_view instance = DefaultInstanceName
     );
 
+    /// Move an active named branch inside one tree, retaining its object and exports.
+    /// Parent-owned slots, bindings and Context candidates cannot be moved this way.
+    void move(NodeId node, NodeId newParent);
+
+    /// Insert before a direct child of newParent. InvalidNodeId places the node
+    /// last. Also changes the position of a node that already belongs to
+    /// newParent.
+    void move(NodeId node, NodeId newParent, NodeId before);
+
     /// Request retirement of a direct child and its dependent closure.
     /// The node can remain allocated until lifecycle readiness permits collection.
     void del(NodeId parent, NodeId child);

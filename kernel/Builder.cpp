@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <iterator>
 #include <utility>
 
 #include <Lattice/kernel/Blueprints.hpp>
@@ -81,20 +83,77 @@ NodeId Builder::add(
     return branch;
 }
 
+void Builder::move(NodeId id, NodeId newParent) {
+    const auto before = nodeSystem_.registry.require(id).parent == newParent ? id : InvalidNodeId;
+    move(id, newParent, before);
+}
+
+void Builder::move(NodeId id, NodeId newParent, NodeId before) {
+    auto& registry = nodeSystem_.registry;
+    const auto& node = registry.require(id);
+    const auto oldParent = node.parent;
+    const auto& destination = registry.require(newParent);
+    if (oldParent == InvalidNodeId || node.state != NodeState::Active || destination.state != NodeState::Active ||
+        nodeSystem_.ops.composing())
+        throw Exception<Builder>("Cannot move node #{} under node #{} in its current state", id, newParent);
+    if (before != InvalidNodeId && registry.require(before).parent != newParent)
+        throw Exception<Builder>("Node #{} is not a child of node #{}", before, newParent);
+    if (oldParent == newParent) {
+        if (before == id) return;
+        const auto children = registry.children(oldParent);
+        const auto target = before == InvalidNodeId ? children.end() : std::ranges::find(children, before);
+        if (std::next(std::ranges::find(children, id)) == target) return;
+        registry.move(id, newParent, before);
+        nodeSystem_.ops.invalidate(newParent);
+        return;
+    }
+    if (node.kind == NodeKind::Slot || node.kind == NodeKind::Binding ||
+        nodeSystem_.ops.root(id) != nodeSystem_.ops.root(newParent) || nodeSystem_.ops.isUnder(newParent, id))
+        throw Exception<Builder>("Cannot move node #{} under node #{}", id, newParent);
+    if (registry.find(node.name, newParent, node.bp) != InvalidNodeId)
+        throw Exception<Builder>("Node '{}' already exists under node #{}", node.name, newParent);
+
+    auto& context = nodeSystem_.context;
+    if (const auto* scope = context.scope(context.findScope(oldParent)))
+        for (const auto& entry : scope->roles)
+            if (entry.target == id || std::ranges::find(entry.candidates, id) != entry.candidates.end())
+                throw Exception<Builder>("Node #{} is selected through its parent's Context", id);
+    if (node.kind == NodeKind::Object && node.bp != InvalidBlueprintId) {
+        if (const auto* scope = context.scope(context.findScope(newParent)))
+            for (const auto& collection : scope->collected)
+                if (nodeSystem_.blueprints.isA(node.bp, collection.api))
+                    throw Exception<Builder>("Node #{} would enter a parent-owned Context collection", id);
+        if (!node.chosen())
+            for (const auto sibling : registry.children(newParent)) {
+                const auto& other = registry.require(sibling);
+                if (other.bp == node.bp && !other.chosen())
+                    throw Exception<Builder>("Node #{} would change a parent-owned choice", id);
+            }
+    }
+
+    const auto affected = nodeSystem_.ops.collectTree(id);
+    registry.move(id, newParent, before);
+    nodeSystem_.ops.invalidate(oldParent);
+    for (const auto changed : affected)
+        nodeSystem_.ops.invalidate(changed);
+}
+
 void Builder::del(NodeId parent, NodeId child) {
-    const auto& owner = nodeSystem_.registry.require(parent);
-    const auto& target = nodeSystem_.registry.require(child);
+  const auto &owner = nodeSystem_.registry.require(parent);
+  const auto &target = nodeSystem_.registry.require(child);
 
-    if (owner.state == NodeState::Retiring)
-        throw Exception<Builder>("Cannot delete a child of retiring node #{}", parent);
+  if (owner.state == NodeState::Retiring)
+    throw Exception<Builder>("Cannot delete a child of retiring node #{}",
+                             parent);
 
-    if (target.parent != parent)
-        throw Exception<Builder>("Node #{} is not a direct child of node #{}", child, parent);
+  if (target.parent != parent)
+    throw Exception<Builder>("Node #{} is not a direct child of node #{}",
+                             child, parent);
 
-    if (target.state == NodeState::Retiring)
-        throw Exception<Builder>("Node #{} is already retiring", child);
+  if (target.state == NodeState::Retiring)
+    throw Exception<Builder>("Node #{} is already retiring", child);
 
-    nodeSystem_.ops.retireBranch(child);
+  nodeSystem_.ops.retireBranch(child);
 }
 
 ::NodeBuild Builder::node(NodeId id) {

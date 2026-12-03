@@ -2,6 +2,7 @@
 
 #include <Lattice/Lattice.hpp>
 #include <Lattice/tests/RuntimeFixture.hpp>
+#include <initializer_list>
 #include <lattice-test/Tests.hpp>
 
 namespace Lattice {
@@ -42,6 +43,83 @@ TEST(Builder_BuildsBranch, RuntimeFixture,
 
     REQUIRE(branch != InvalidNodeId);
     REQUIRE(fixture.build(branch).find<BuilderTestObject>("object").exists());
+}
+
+TEST(Builder_MovesBranchInPlace, RuntimeFixture,
+    "Перенос сохраняет объект, поколение, экспорты и дочерние узлы.") {
+    auto& nodes = fixture.run_ctx.nodes;
+    const auto left = nodes.factory.folder(fixture.root, "left");
+    const auto right = nodes.factory.folder(fixture.root, "right");
+    const auto type = nodes.blueprints.addComposition("BuilderMovable", composeObject);
+    const auto branch = nodes.builder.add(left, type, "panel");
+    const auto child = fixture.build(branch).find<BuilderTestObject>("object");
+    const auto generation = nodes.registry.generation(branch);
+    const auto* object = child.get();
+    int setting = 17;
+    const auto param = nodes.exports.param(branch, "setting", setting);
+    nodes.builder.move(branch, right);
+    REQUIRE(nodes.registry.find("panel", right, type) == branch);
+    REQUIRE(nodes.registry.find("panel", left, type) == InvalidNodeId);
+    REQUIRE(nodes.registry.generation(branch) == generation);
+    REQUIRE(fixture.build(branch).find<BuilderTestObject>("object").get() == object);
+    REQUIRE(nodes.exports.find(branch, "setting") == param);
+    REQUIRE(nodes.exports.value(param).get<int64_t>() == 17);
+
+    const auto obstacle = nodes.builder.add(left, type, "panel");
+    bool rejected = false;
+    try {
+        nodes.builder.move(branch, left);
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    REQUIRE(rejected);
+    REQUIRE(nodes.registry.find("panel", left, type) == obstacle);
+    REQUIRE(nodes.registry.require(branch).parent == right);
+
+    rejected = false;
+    try {
+        nodes.builder.move(right, branch);
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    REQUIRE(rejected);
+    nodes.builder.del(fixture.root, left);
+    nodes.ops.maintain();
+    REQUIRE(nodes.registry.find("panel", right, type) == branch);
+}
+
+TEST(Builder_ReordersChildrenInPlace, RuntimeFixture,
+     "Позиция при переносе меняет порядок детей с сохранением их "
+     "идентичности.") {
+    auto& nodes = fixture.run_ctx.nodes;
+    const auto source = nodes.factory.folder(fixture.root, "source");
+    const auto group = nodes.factory.folder(fixture.root, "group");
+    const auto first = nodes.factory.folder(group, "first");
+    const auto second = nodes.factory.folder(group, "second");
+    const auto incoming = nodes.factory.folder(source, "incoming");
+    const auto generation = nodes.registry.generation(second);
+    const auto orderIs = [&](std::initializer_list<NodeId> expected) {
+        return std::ranges::equal(nodes.registry.children(group), expected);
+    };
+
+    nodes.builder.move(second, group, first);
+    CHECK(orderIs({second, first}));
+    CHECK(nodes.registry.generation(second) == generation);
+    CHECK(nodes.registry.find("second", group) == second);
+
+    nodes.builder.move(incoming, group, first);
+    CHECK(orderIs({second, incoming, first}));
+    nodes.builder.move(second, group, InvalidNodeId);
+    CHECK(orderIs({incoming, first, second}));
+
+    bool rejected = false;
+    try {
+        nodes.builder.move(second, group, source);
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    CHECK(rejected);
+    CHECK(orderIs({incoming, first, second}));
 }
 
 TEST(Builder_BuildsRoot, RuntimeFixture,

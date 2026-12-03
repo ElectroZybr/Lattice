@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -14,6 +15,7 @@ class NodeRegistry : public ObjectRegistry<Node, NodeId, NodeKey, NodeKeyHash> {
     std::vector<std::vector<NodeId>> children_;
     std::vector<uint64_t> generations_;
     uint64_t nextGeneration_ = 1;
+    uint64_t moveRevision_ = 0;
     
 public:
     void clear() {
@@ -64,6 +66,25 @@ public:
     std::span<const NodeId> children(NodeId id) const {
         require(id);
         return children_[id];
+    }
+
+    uint64_t moveRevision() const noexcept { return moveRevision_; }
+
+    void move(NodeId id, NodeId newParent, NodeId before) {
+        auto& node = require(id);
+        const auto oldParent = node.parent;
+        auto& destination = children_[newParent];
+        if (oldParent != newParent) {
+            const NodeKey previous{node.name, oldParent, node.bp};
+            if (Base::find(previous) != id) throw Exception<NodeRegistry>("Node #{} has no movable name", id);
+            destination.reserve(destination.size() + 1);
+            rekey(id, previous, NodeKey{node.name, newParent, node.bp});
+        }
+        std::erase(children_[oldParent], id);
+        const auto position = before == InvalidNodeId ? destination.end() : std::ranges::find(destination, before);
+        destination.insert(position, id);
+        node.parent = newParent;
+        ++moveRevision_;
     }
 
     void destroy(NodeId id) {

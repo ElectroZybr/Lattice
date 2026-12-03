@@ -46,7 +46,10 @@ public:
 
     template<typename Name>
     void remove(const Name& name) {
-        lookup_.erase(Key{name});
+        if constexpr (requires { lookup_.erase(name); })
+            lookup_.erase(name);
+        else
+            lookup_.erase(Key{name});
     }
 
     void remove(Id id) {

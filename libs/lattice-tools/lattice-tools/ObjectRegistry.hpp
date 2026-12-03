@@ -123,6 +123,12 @@ public:
         return NamedRegistry<Id, Key, Hash>::valid(id);
     }
 
+protected:
+    void rekey(Id id, const Key& previous, const Key& next) {
+        names_.add(next, id);
+        names_.remove(previous);
+    }
+
 private:
     std::vector<std::optional<Object>> objects_;
     std::vector<Id> freeIds_;
