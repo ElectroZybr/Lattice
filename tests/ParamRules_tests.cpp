@@ -105,6 +105,43 @@ TEST(ParamRules_RangeIncludesEnds, RuntimeFixture,
     REQUIRE(!rules.setter && rules.choices.empty());
 }
 
+TEST(ParamRules_OverrideRange, RuntimeFixture, "Range and value are written together and restored on reset") {
+    auto settings = fixture.build(fixture.root).emplace<Settings>("settings");
+    const ExportId id = settings.param("steps", &Settings::steps).range(1, 20);
+    auto& exports = fixture.run_ctx.nodes.exports;
+    ExportsView view{fixture.run_ctx.nodes};
+    const ParamRange range{Value{30}, Value{40}};
+    CHECK(!view.setRange(id, range));
+    CHECK(!view.rangeOverride(id));
+    REQUIRE(view.setRange(id, range, Value{35}));
+    CHECK(settings->steps == 35);
+    CHECK(view.rules(id).min == 30.0);
+    CHECK(!exports.set(id, 20));
+    CHECK(!view.resetRange(id));
+    CHECK(view.rules(id).max == 40.0);
+    REQUIRE(view.resetRange(id, Value{15}));
+    CHECK(settings->steps == 15);
+    CHECK(!view.rangeOverride(id));
+    CHECK(view.rules(id).min == 1.0);
+}
+
+TEST(ParamRules_RangeAndLink, RuntimeFixture, "A new range and link are validated together") {
+    auto settings = fixture.build(fixture.root).emplace<Settings>("settings");
+    auto source = fixture.build(fixture.root).emplace<Settings>("source");
+    const auto id = settings.param("steps", &Settings::steps).range(1, 20).id();
+    const auto target = static_cast<ExportId>(source.param("steps", &Settings::steps));
+    auto& exports = fixture.run_ctx.nodes.exports;
+    ExportsView view{fixture.run_ctx.nodes};
+    REQUIRE(exports.set(target, 31));
+    REQUIRE(view.setRange(id, {Value{30}, Value{40}}, Value{"&/source/steps"}));
+    CHECK(settings->steps == 31);
+    CHECK(view.link(id)->target == target);
+    CHECK(!view.setRange(id, {Value{2}, Value{9}}, Value{"&/source/steps"}));
+    CHECK(view.rules(id).min == 30.0);
+    REQUIRE(exports.set(target, 36));
+    CHECK(settings->steps == 36);
+}
+
 TEST(ParamRules_FloatReadsAsWritten, RuntimeFixture,
     "float показывается кратчайшей записью: 0.01f — это 0.01, и обратная запись даёт то же число.") {
     auto& exports = fixture.run_ctx.nodes.exports;

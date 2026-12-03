@@ -186,6 +186,21 @@ public:
         return nodeSystem_->exports.rules(id);
     }
 
+    /// Override a declared numeric range, optionally applying a numeric value in the same operation.
+    Lattice::ParamResult setRange(Lattice::ExportId id, const Lattice::ParamRange& range,
+                                  const std::optional<Lattice::Value>& value = {}) const {
+        return changeRange(id, range, value);
+    }
+
+    /// Restore the range declared in composition, optionally with an accompanying numeric value.
+    Lattice::ParamResult resetRange(Lattice::ExportId id, const std::optional<Lattice::Value>& value = {}) const {
+        return changeRange(id, std::nullopt, value);
+    }
+
+    std::optional<Lattice::ParamRange> rangeOverride(Lattice::ExportId id) const {
+        return nodeSystem_->exports.rangeOverride(id);
+    }
+
     // Removes an explicit edit from observers; does not restore object state.
     void reset(const Lattice::ResolvedExport& target) const {
         nodeSystem_->exports.reset(target.id);
@@ -335,6 +350,24 @@ public:
     }
 
 private:
+    Lattice::ParamResult changeRange(Lattice::ExportId id, const std::optional<Lattice::ParamRange>& range,
+                                     const std::optional<Lattice::Value>& value) const {
+        if (!value || !value->is<std::string>() || !value->require<std::string>().starts_with('&'))
+            return nodeSystem_->exports.changeRange(id, range, value);
+        const auto* entry = nodeSystem_->exports.get(id);
+        if (!entry || entry->owner == Lattice::InvalidNodeId)
+            return Lattice::reject(Lattice::ParamError::Link, std::format("no export #{}", id));
+        const std::string_view name{value->require<std::string>()};
+        std::vector<std::string> candidates;
+        const auto to = findLinked(entry->owner, name.substr(1), candidates);
+        if (!candidates.empty())
+            return Lattice::reject(Lattice::ParamError::Link, std::format("'{}' is ambiguous: choose a path", name), 0,
+                                   0, std::move(candidates));
+        if (to == Lattice::InvalidExportId)
+            return Lattice::reject(Lattice::ParamError::Link, std::format("no export '{}'", name));
+        return nodeSystem_->exports.linkRange(id, to, name.substr(1), range);
+    }
+
     /// The export a link names; an ambiguous name leaves the paths of its candidates.
     Lattice::ExportId findLinked(Lattice::NodeId owner, std::string_view name, std::vector<std::string>& candidates) const {
         if (name.starts_with('/')) {

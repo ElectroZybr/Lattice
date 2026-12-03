@@ -3,7 +3,7 @@
         ["glm 1.0.1#f56260b5"] = {
             repo = {
                 branch = "master",
-                commit = "d900c309b101f95e7ca8254eadafee40bd43ad73",
+                commit = "511a3c4536a12318e7c1effa012dc8d7b5637526",
                 url = "https://github.com/xmake-io/xmake-repo.git"
             },
             version = "1.0.1"
@@ -11,7 +11,7 @@
         ["indicators 2.3#f56260b5"] = {
             repo = {
                 branch = "master",
-                commit = "d900c309b101f95e7ca8254eadafee40bd43ad73",
+                commit = "511a3c4536a12318e7c1effa012dc8d7b5637526",
                 url = "https://github.com/xmake-io/xmake-repo.git"
             },
             version = "2.3"

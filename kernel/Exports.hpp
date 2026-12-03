@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -138,7 +139,10 @@ struct Export {
 };
 
 /// Set — a write, Link — a link was put (the value is the target's now), Follow — the value came by a link.
-enum class ParamChange : uint8_t { Set, Reset, Remove, Link, Follow };
+enum class ParamChange : uint8_t { Set, Reset, Remove, Link, Follow, Range };
+
+/// Exact numeric bounds, in the same Value type as the parameter.
+using ParamRange = std::array<Value, 2>;
 
 /// Where an export points: `scene = &bg`. A broken link (its target is gone) keeps the name and the last value.
 struct ExportLink {
@@ -184,6 +188,10 @@ struct Executor {
 struct ParamState {
     virtual ~ParamState() = default;
     virtual ParamRules rules() const = 0;
+    virtual std::optional<ParamRange> rangeOverride() const { return {}; }
+    virtual ParamResult changeRange(const std::optional<ParamRange>&, const std::optional<Value>&) {
+        return reject(ParamError::Range, "parameter has no declared range");
+    }
 };
 
 namespace detail {
@@ -299,6 +307,7 @@ struct TypedParam final : ParamState {
     T* field = nullptr;
     const Executor* executor = nullptr;
     LATTICE_NO_UNIQUE_ADDRESS Bounds bounds{};
+    LATTICE_NO_UNIQUE_ADDRESS Bounds originalBounds{};
     std::vector<T> choices;
     size_t maxLength = std::numeric_limits<size_t>::max();
     std::function<ParamResult(const T&)> setter;
@@ -307,10 +316,16 @@ struct TypedParam final : ParamState {
         if constexpr (Ordered)
             if (bounds && !(value >= bounds->first && value <= bounds->second)) return false;
         if constexpr (std::equality_comparable<T>)
-            if (!choices.empty() && std::ranges::find(choices, value) == choices.end()) return false;
+            if (!acceptsChoice(value)) return false;
         if constexpr (std::is_same_v<T, std::string>)
             if (value.size() > maxLength) return false;
         return true;
+    }
+
+    bool acceptsChoice(const T& value) const
+        requires std::equality_comparable<T>
+    {
+        return choices.empty() || std::ranges::find(choices, value) != choices.end();
     }
 
     /// Why a value the rules do not accept is refused.
@@ -369,6 +384,69 @@ struct TypedParam final : ParamState {
         for (const auto& choice : choices) result.choices.push_back(ParamAdapter<T>::get(choice));
         if (maxLength != std::numeric_limits<size_t>::max()) result.maxLength = maxLength;
         result.setter = static_cast<bool>(setter);
+        return result;
+    }
+
+    std::optional<ParamRange> rangeOverride() const override {
+        if constexpr (Ordered) {
+            if (originalBounds)
+                return ParamRange{ParamAdapter<T>::get(bounds->first), ParamAdapter<T>::get(bounds->second)};
+        }
+        return {};
+    }
+
+    ParamResult changeRange(const std::optional<ParamRange>& range, const std::optional<Value>& value) override {
+        if constexpr (Ordered)
+            return replaceBounds(range, value);
+        else
+            return ParamState::changeRange(range, value);
+    }
+
+    static bool rangeNumber(T& out, const Value& value)
+        requires Ordered
+    {
+        const auto* number = detail::held<T>(value);
+        if (!number) return false;
+        if constexpr (std::is_integral_v<T>)
+            if (*number < static_cast<int64_t>(std::numeric_limits<T>::lowest()) ||
+                static_cast<uint64_t>(*number < 0 ? 0 : *number) > static_cast<uint64_t>(std::numeric_limits<T>::max()))
+                return false;
+        if constexpr (std::is_floating_point_v<T>)
+            if (!std::isfinite(*number) || std::abs(*number) > std::numeric_limits<T>::max()) return false;
+        out = static_cast<T>(*number);
+        return true;
+    }
+
+    ParamResult replaceBounds(const std::optional<ParamRange>& range, const std::optional<Value>& value)
+        requires Ordered
+    {
+        if (!bounds) return ParamState::changeRange(range, value);
+        const auto original = originalBounds.value_or(*bounds);
+        auto next = original;
+        if (range && (!rangeNumber(next.first, (*range)[0]) || !rangeNumber(next.second, (*range)[1])))
+            return reject(ParamError::Type, "range endpoints must have the parameter's numeric type");
+        if (!(next.first <= next.second)) return reject(ParamError::Range, "range minimum exceeds maximum");
+
+        ParamResult result;
+        const auto update = [&] {
+            T candidate = *field;
+            if (value && !rangeNumber(candidate, *value)) {
+                result = detail::typeMismatch<T>(*value);
+                return;
+            }
+            if (!(candidate >= next.first && candidate <= next.second)) {
+                result = reject(ParamError::Range,
+                                std::format("{} is outside [{}..{}]", candidate, next.first, next.second));
+                return;
+            }
+            if (value && !(result = acceptsChoice(candidate) ? apply(candidate) : notAChoice(candidate))) return;
+            bounds = next;
+            originalBounds = next == original ? Bounds{} : Bounds{original};
+        };
+        if (executor)
+            executor->call(update);
+        else
+            update();
         return result;
     }
 
@@ -705,6 +783,21 @@ public:
         return it == states_.end() ? ParamRules{} : it->second->rules();
     }
 
+    std::optional<ParamRange> rangeOverride(ExportId id) const {
+        const auto it = states_.find(id);
+        return it == states_.end() ? std::nullopt : it->second->rangeOverride();
+    }
+
+    ParamResult changeRange(ExportId id, const std::optional<ParamRange>& range,
+                            const std::optional<Value>& value = {}) {
+        if (!live(id) || exports_[id].kind != ExportKind::Param)
+            return reject(ParamError::Type, "range requires an active numeric parameter");
+        if (auto result = replaceRange(id, range, value); !result) return result;
+        notify(id, ParamChange::Range);
+        if (value && live(id)) return written(id, *value);
+        return {};
+    }
+
     template<typename... Args, typename F>
     ExportId action(NodeId owner, std::string_view name, F&& callback,
                     ArgumentNames<sizeof...(Args)> names = {}) {
@@ -827,6 +920,10 @@ public:
     /// Point `from` at `to` of the same kind: a param takes its value from now on, an action forwards calls to it.
     /// A write of its own (set) ends a param's link; the name is what tools show (`&bg`), the target's by default.
     ParamResult link(ExportId from, ExportId to, std::string_view name = {}) { return connect(from, to, name, true); }
+
+    ParamResult linkRange(ExportId from, ExportId to, std::string_view name, const std::optional<ParamRange>& range) {
+        return connect(from, to, name, true, &range);
+    }
 
     /// A link the declaration brings (composition): no observer hears it, it is not an edit.
     ParamResult follow(ExportId from, ExportId to) { return connect(from, to, {}, false); }
@@ -1033,10 +1130,19 @@ private:
         return true;
     }
 
-    ParamResult connect(ExportId from, ExportId to, std::string_view name, bool announce) {
+    ParamResult replaceRange(ExportId id, const std::optional<ParamRange>& range, const std::optional<Value>& value) {
+        const auto it = states_.find(id);
+        if (it == states_.end()) return reject(ParamError::Range, "parameter has no declared range");
+        return it->second->changeRange(range, value);
+    }
+
+    ParamResult connect(ExportId from, ExportId to, std::string_view name, bool announce,
+                        const std::optional<ParamRange>* range = nullptr) {
         if (!live(from) || !live(to)) return refuseLink(std::format("no export #{}", live(from) ? to : from));
         const auto& source = exports_[from];
         const auto& target = exports_[to];
+        if (range && source.kind != ExportKind::Param)
+            return reject(ParamError::Type, "range requires an active numeric parameter");
         if (source.kind != target.kind)
             return refuseLink(std::format("'{}' and '{}' are not of one kind", source.name, target.name));
         for (ExportId at = to; at != InvalidExportId; at = targetOf(at))
@@ -1050,7 +1156,8 @@ private:
                 return refuseLink(std::format("'{}' is {}, '{}' is {}", source.name, detail::valueKind(own),
                                               target.name, detail::valueKind(value)));
             const Param& param = params_[source.slot];
-            if (auto result = param.set(param.object, value); !result) return result;
+            if (auto result = range ? replaceRange(from, *range, value) : param.set(param.object, value); !result)
+                return result;
         } else if (!sameArguments(actions_[source.slot], actions_[target.slot])) {
             return refuseLink(std::format("'{}' and '{}' take other arguments", source.name, target.name));
         }
@@ -1065,8 +1172,9 @@ private:
         exports_[from].linked = exports_[to].linked = true;
         if (source.kind == ExportKind::Param) {
             answered(from);
-            if (announce) notify(from, ParamChange::Link);
-            push(from, value);
+            if (range) notify(from, ParamChange::Range);
+            if (announce && live(from)) notify(from, ParamChange::Link);
+            if (live(from)) push(from, value);
         }
         return {};
     }

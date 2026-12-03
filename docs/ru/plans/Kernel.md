@@ -4,6 +4,8 @@
 
 ## Этапы
 
+- [x] Переопределение объявленного диапазона вместе со значением, действующие правила и уведомление для настройки из общего конфига
+
 - [x] Папки и библиотеки в нижнем регистре: `docs`, `libs`, `kernel`, `tools`; `lattice-tools`, `lattice-logger`, `lattice-sysinfo`, `lbm-runner`, `lbm-history`, `lbm`; пакет `lattice-bmrunner` → `lbm-runner`
 - [x] Имя шаблонного типа в дереве: `CallStage<Verlet>`, а не `Verlet>` (`Blueprint::shortName` снимает квалификаторы и в аргументах шаблона)
 - [x] `Lattice.tests` собирается: тесты библиотек переехали в `libs/<имя>/tests`, корневой `tests/` — только ядро
