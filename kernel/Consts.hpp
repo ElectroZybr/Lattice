@@ -5,23 +5,23 @@
 
 namespace Lattice {
 
-enum class NodeKind : uint8_t {
-    Folder,
-    Object,
-    Slot,
-    Binding
-};
+enum class NodeKind : uint8_t { Folder, Object, Slot, Binding };
 
 using NodeId = uint32_t;
+using ExportId = uint32_t;
 using RoleId = uint32_t;
 using BlueprintId = uint32_t;
 using ContextScopeId = uint32_t;
 
 inline constexpr NodeId InvalidNodeId = std::numeric_limits<NodeId>::max();
+inline constexpr ExportId InvalidExportId =
+    std::numeric_limits<ExportId>::max();
 inline constexpr RoleId InvalidRoleId = std::numeric_limits<RoleId>::max();
-inline constexpr BlueprintId InvalidBlueprintId = std::numeric_limits<BlueprintId>::max();
-inline constexpr ContextScopeId InvalidContextScopeId = std::numeric_limits<ContextScopeId>::max();
+inline constexpr BlueprintId InvalidBlueprintId =
+    std::numeric_limits<BlueprintId>::max();
+inline constexpr ContextScopeId InvalidContextScopeId =
+    std::numeric_limits<ContextScopeId>::max();
 
 inline constexpr std::string_view DefaultInstanceName{};
 
-}
+} // namespace Lattice

@@ -4,6 +4,7 @@
 
 ## Не выпущено
 
+- **добавлено** Хук мутаций ядра (`Mutations`, `MutationsView`, `NodeBuild::mutations()`): события `ParamMutation` (со снимками `before`/`after` для явных записей, ссылок, диапазонов, `Focus` и `Slot`), `TreeMoveMutation` из `Builder::move`, `CustomMutation`, границы транзакций `GroupScope` (`commit`/`cancel`) и `SuppressScope` — при отсутствии подписчика горячий путь записи не читает прежнее состояние.
 - **добавлено** Пакетный менеджер ядра (`PackageManager`, `PackagesView`, `PackageHost`): метаданные `description`, `author`, `license`, `homepage` в `Lattice::Package` и `package.toml`, поддержка data-only пакетов и `enabled = false` без открытия `.so`, горячая загрузка и выгрузка пакетов (`enable`, `unload`, `finishUnloads` в `NodeOps::maintain()` с удалением из `Blueprints`, очисткой слотов и `dlclose`), `NodeBuild::packages()` и системный узел `Packages` с дочерними `Package:<id>` (обычный параметр `enabled` для стандартных слоёв конфигурации).
 
 - **добавлено** `Builder::move` переносит активную ветку в том же дереве с сохранением её объекта, экспортов и детей. Третий аргумент позволяет вставить ветку перед ребёнком нового родителя или переместить её внутри прежнего.
