@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <exception>
+#include <format>
 #include <ranges>
 #include <thread>
 #include <chrono>
@@ -523,6 +524,15 @@ void NodeOps::destroyBranch(NodeId id) {
     if (!nodeSystem_.registry.get(id))
         return;
 
+    std::string label;
+    {
+        const auto& dying = nodeSystem_.registry.require(id);
+        if (const auto* bp = dying.bp != InvalidBlueprintId ? nodeSystem_.blueprints.get(dying.bp) : nullptr)
+            label += bp->name;
+        if (!dying.name.empty())
+            label += std::format(":{}", dying.name);
+    }
+
     clearContents(id);
 
     nodeSystem_.context.removeTarget(id);
@@ -534,6 +544,7 @@ void NodeOps::destroyBranch(NodeId id) {
     const NodeId parent = nodeSystem_.registry.require(id).parent;
     nodeSystem_.dependencies.removeNode(id);
     nodeSystem_.registry.destroy(id);
+    Logger::info("NodeOps", "removed node '{}'", label);
     std::erase(dirty_, id);
     std::erase(configured_, id);
     std::erase_if(observations_, [id](const auto& entry) { return entry.first == id || entry.second == id; });

@@ -341,10 +341,11 @@ TEST(Package_ManifestDataOnlyAndDisabled, RuntimeFixture,
         }
         REQUIRE(refused);
 
-        // Cascade unload disables both Empty and DataPack.
+        // Cascade unload disables both Empty and DataPack (keeping the library mapped by default).
         REQUIRE(fixture.packageManager.unload("DataPack", true));
         REQUIRE(emptyPkg->status == LoadStatus::Disabled);
-        REQUIRE(emptyPkg->library == nullptr);
+        REQUIRE(emptyPkg->library != nullptr);
+        REQUIRE(fixture.run_ctx.blueprints.find("Empty") == InvalidBlueprintId);
         REQUIRE(dataPack->status == LoadStatus::Disabled);
     }
 }
@@ -386,8 +387,8 @@ TEST(Package_HotUnloadAndReloadWithBranches, RuntimeFixture,
     }
     REQUIRE(blockedByDependent);
 
-    // Cascade unload retires branches, drops blueprints, closes libraries.
-    REQUIRE(fixture.packageManager.unload("Provider", true));
+    // Cascade unload with closeLibrary=true retires branches, drops blueprints, and closes libraries.
+    REQUIRE(fixture.packageManager.unload("Provider", true, InvalidNodeId, true));
     REQUIRE(fixture.run_ctx.nodes.registry.get(consumerNode) == nullptr);
     REQUIRE(fixture.run_ctx.nodes.registry.get(providerNode) == nullptr);
     REQUIRE(fixture.run_ctx.blueprints.find("Consumer") == InvalidBlueprintId);
@@ -442,7 +443,7 @@ TEST(Package_SlotImplementationUnloadAndReload, RuntimeFixture,
     const BlueprintId implBp = fixture.run_ctx.blueprints.find("SlotImpl::Answer");
     REQUIRE(implBp != InvalidBlueprintId);
 
-    REQUIRE(fixture.packageManager.unload("SlotImpl", false));
+    REQUIRE(fixture.packageManager.unload("SlotImpl", false, InvalidNodeId, true));
     REQUIRE(pkg->status == LoadStatus::Disabled);
     REQUIRE(pkg->library == nullptr);
     REQUIRE(fixture.run_ctx.blueprints.find("SlotImpl::Answer") == InvalidBlueprintId);
@@ -477,7 +478,7 @@ TEST(Package_AsyncUnloadCompletesInMaintain, RuntimeFixture,
     Blocker* blockerPtr = blocker.get();
 
     // Unload starts retiring, but library stays open until blocker is ready.
-    REQUIRE(!fixture.packageManager.unload("Empty", false));
+    REQUIRE(!fixture.packageManager.unload("Empty", false, InvalidNodeId, true));
     const auto* pkg = fixture.packageManager.findCandidate("Empty");
     REQUIRE(pkg->status == LoadStatus::Unloading);
     REQUIRE(pkg->library != nullptr);
@@ -589,6 +590,136 @@ TEST(Package_HostAndViewExportsAndConfigParam, RuntimeFixture,
     fixture.run_ctx.nodes.exports.invoke(rescanId, rescanCtx);
     REQUIRE(fixture.packageManager.findCandidate("Beta") != nullptr);
     REQUIRE(fixture.run_ctx.nodes.registry.find("Beta", host.node(), packageBp) != InvalidNodeId);
+}
+
+TEST(Package_EnableCallbackAndLifecycleLogs, RuntimeFixture,
+    "Включение через PackageHost вызывает onEnabled с загруженными пакетами, а создание/удаление узлов и пакетов попадают в лог.")
+{
+    fixture.packageManager.discover(std::string(LATTICE_TEST_PACKAGES) + "/Provider");
+    fixture.packageManager.discover(std::string(LATTICE_TEST_PACKAGES) + "/Consumer");
+    fixture.packageManager.checkCandidates();
+    fixture.packageManager.loadCandidates();
+
+    PackageHost host(fixture.run_ctx.nodes, fixture.packageManager, fixture.root);
+
+    std::vector<std::string> enabledCalls;
+    host.onEnabled([&](std::span<const std::string> loaded) {
+        for (const auto& id : loaded) {
+            enabledCalls.push_back(id);
+            const auto* candidate = fixture.packageManager.findCandidate(id);
+            if (candidate && candidate->compositionBlueprint != InvalidBlueprintId)
+                fixture.run_ctx.nodes.builder.add(fixture.root, candidate->compositionBlueprint, "rebuilt");
+        }
+    });
+
+    const BlueprintId consumerBp = fixture.run_ctx.blueprints.find("Consumer");
+    REQUIRE(consumerBp != InvalidBlueprintId);
+    const NodeId initial = fixture.run_ctx.nodes.builder.add(fixture.root, consumerBp, "c1");
+    REQUIRE(fixture.run_ctx.nodes.registry.get(initial) != nullptr);
+
+    std::vector<std::string> logs;
+    const auto sinkId = LogSystem::addSink([&](const LogEvent& event) {
+        logs.push_back(event.text.render());
+    });
+    struct SinkGuard {
+        LogSystem::SinkId id;
+        ~SinkGuard() { LogSystem::removeSink(id); }
+    } sinkGuard{sinkId};
+
+    const ExportId disableId = fixture.run_ctx.nodes.exports.find(host.node(), "disable");
+    const ExportId enableId = fixture.run_ctx.nodes.exports.find(host.node(), "enable");
+    REQUIRE(disableId != InvalidExportId);
+    REQUIRE(enableId != InvalidExportId);
+
+    // Cascade disable unloads Consumer and Provider and logs removed nodes + unloaded packages.
+    {
+        ActionContext ctx{host.node()};
+        std::array<Value, 2> args{Value{std::string("Provider")}, Value{true}};
+        fixture.run_ctx.nodes.exports.invoke(disableId, ctx, args);
+    }
+    REQUIRE(fixture.packageManager.findCandidate("Consumer")->status == LoadStatus::Disabled);
+    REQUIRE(fixture.packageManager.findCandidate("Provider")->status == LoadStatus::Disabled);
+    REQUIRE(fixture.run_ctx.nodes.registry.get(initial) == nullptr);
+
+    const auto hasLog = [&](std::string_view needle) {
+        return std::ranges::any_of(logs, [&](const std::string& line) {
+            return line.find(needle) != std::string::npos;
+        });
+    };
+    REQUIRE(hasLog("removed node 'Consumer:c1'"));
+    REQUIRE(hasLog("Disabled package 'Consumer'"));
+    REQUIRE(hasLog("Disabled package 'Provider'"));
+    REQUIRE(fixture.packageManager.findCandidate("Consumer")->library != nullptr);
+    REQUIRE(fixture.packageManager.findCandidate("Provider")->library != nullptr);
+
+    logs.clear();
+
+    // Recursive enable reloads Provider then Consumer, invokes onEnabled, rebuilds branches and logs them.
+    {
+        ActionContext ctx{host.node()};
+        std::array<Value, 2> args{Value{std::string("Consumer")}, Value{true}};
+        fixture.run_ctx.nodes.exports.invoke(enableId, ctx, args);
+    }
+    REQUIRE(enabledCalls.size() == 2);
+    REQUIRE(enabledCalls[0] == "Provider");
+    REQUIRE(enabledCalls[1] == "Consumer");
+    REQUIRE(hasLog("Loaded package 'Provider'"));
+    REQUIRE(hasLog("Loaded package 'Consumer'"));
+    REQUIRE(hasLog("added node 'Consumer:rebuilt'"));
+
+    // Enabling an already loaded package does not re-trigger onEnabled.
+    enabledCalls.clear();
+    {
+        ActionContext ctx{host.node()};
+        std::array<Value, 2> args{Value{std::string("Consumer")}, Value{false}};
+        fixture.run_ctx.nodes.exports.invoke(enableId, ctx, args);
+    }
+    REQUIRE(enabledCalls.empty());
+}
+
+TEST(Package_RestartRequiredAndCloseLibrary, RuntimeFixture,
+    "RestartRequired не сносит живой пакет, а обычный disable держит .so до явной выгрузки при удалении плагина.")
+{
+    TempDir dir("restart");
+    writeTextFile(dir.path / "CoreData" / "package.toml",
+        "id = \"CoreData\"\n"
+        "version = \"1.0.0\"\n"
+        "lifecycle = \"restart\"\n");
+
+    fixture.packageManager.discover(dir.path);
+    fixture.packageManager.discover(std::string(LATTICE_TEST_PACKAGES) + "/Empty");
+    fixture.packageManager.checkCandidates();
+    fixture.packageManager.loadCandidates();
+
+    PackageHost host(fixture.run_ctx.nodes, fixture.packageManager, fixture.root);
+    auto view = fixture.build(fixture.root).packages();
+
+    // RestartRequired keeps status Loaded and marks pendingRestart.
+    REQUIRE(fixture.packageManager.disable("CoreData"));
+    const auto infoDisabled = view.info("CoreData");
+    REQUIRE(infoDisabled.has_value());
+    REQUIRE(infoDisabled->status == LoadStatus::Loaded);
+    REQUIRE(!infoDisabled->enabled);
+    REQUIRE(infoDisabled->lifecycle == PackageLifecycle::RestartRequired);
+    REQUIRE(infoDisabled->pendingRestart);
+
+    // Re-enabling clears pendingRestart.
+    REQUIRE(fixture.packageManager.enable("CoreData"));
+    const auto infoReenabled = view.info("CoreData");
+    REQUIRE(infoReenabled.has_value());
+    REQUIRE(infoReenabled->enabled);
+    REQUIRE(!infoReenabled->pendingRestart);
+
+    // Regular disable keeps library mapped; explicit closeLibrary unloads it afterwards.
+    const auto* empty = fixture.packageManager.findCandidate("Empty");
+    REQUIRE(empty != nullptr);
+    REQUIRE(empty->library != nullptr);
+    REQUIRE(fixture.packageManager.disable("Empty"));
+    REQUIRE(empty->status == LoadStatus::Disabled);
+    REQUIRE(empty->library != nullptr);
+
+    REQUIRE(fixture.packageManager.unload("Empty", false, InvalidNodeId, true));
+    REQUIRE(empty->library == nullptr);
 }
 
 }

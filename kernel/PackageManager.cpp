@@ -133,6 +133,9 @@ std::optional<PackageManifest> parseManifestFile(const std::filesystem::path& fi
                 manifest.kernelApi = VersionRange::parseVersion(val);
             else if (key == "library")
                 manifest.libraryFile = val;
+            else if (key == "lifecycle")
+                manifest.lifecycle = (val == "restart" || val == "restart_required")
+                    ? PackageLifecycle::RestartRequired : PackageLifecycle::Hot;
             else if (key == "enabled")
                 manifest.defaultEnabled = (val != "false" && val != "0" && val != "off");
         } else if (section == "dependencies") {
@@ -161,6 +164,7 @@ PackageManifest manifestOf(const Package& package, bool hasCompose) {
         .homepage = std::string(package.homepage),
         .version = package.version,
         .kernelApi = package.kernelApi,
+        .lifecycle = package.lifecycle,
         .hasComposition = hasCompose
     };
     for (const auto& impl : package.implementations)
@@ -596,6 +600,9 @@ bool PackageManager::loadPackage(PackageCandidate* candidate) {
     if (candidate->manifest.homepage.empty() && !package->homepage.empty())
         candidate->manifest.homepage = std::string(package->homepage);
 
+    if (package->lifecycle == PackageLifecycle::RestartRequired)
+        candidate->manifest.lifecycle = PackageLifecycle::RestartRequired;
+
     candidate->manifest.hasComposition = (compose != nullptr);
     candidate->manifest.implementations.assign(package->implementations.begin(), package->implementations.end());
     candidate->manifest.providedImplementations.clear();
@@ -699,7 +706,7 @@ void PackageManager::collectEnableOrder(const std::string& id, bool recursive, s
     order.push_back(id);
 }
 
-bool PackageManager::enable(std::string_view id, bool recursive) {
+bool PackageManager::enable(std::string_view id, bool recursive, std::vector<std::string>* loaded) {
     const std::string key(id);
     auto it = candidates_.find(key);
     if (it == candidates_.end())
@@ -710,9 +717,20 @@ bool PackageManager::enable(std::string_view id, bool recursive) {
         return true;
     }
 
+    if (it->second.manifest.lifecycle == PackageLifecycle::RestartRequired) {
+        it->second.enabled = true;
+        Logger::info(tag, "Package '{}' will be enabled after restart", key);
+        return true;
+    }
+
     std::vector<std::string> order;
     std::vector<std::string> visiting;
     collectEnableOrder(key, recursive, order, visiting);
+
+    for (const auto& nextId : order) {
+        if (candidates_.at(nextId).manifest.lifecycle == PackageLifecycle::RestartRequired)
+            throw Error("Cannot enable '{}': dependency '{}' requires a restart", id, nextId);
+    }
 
     for (const auto& nextId : order) {
         auto& candidate = candidates_.at(nextId);
@@ -724,6 +742,9 @@ bool PackageManager::enable(std::string_view id, bool recursive) {
             std::erase(loadQueue, &candidate);
             throw Error("Failed to load package '{}': {}", nextId, candidate.diagnostic.message);
         }
+        Logger::info(tag, "Loaded package '{}'", nextId);
+        if (loaded)
+            loaded->push_back(nextId);
     }
     return true;
 }
@@ -755,18 +776,32 @@ std::vector<std::string> PackageManager::dependents(std::string_view id, bool ac
     return order;
 }
 
-bool PackageManager::unload(std::string_view id, bool cascade, NodeId protectedHost) {
+bool PackageManager::unload(std::string_view id, bool cascade, NodeId protectedHost, bool closeLibrary) {
     const std::string key(id);
     auto it = candidates_.find(key);
     if (it == candidates_.end())
         throw Error("Unknown package '{}'", id);
 
     PackageCandidate& rootCandidate = it->second;
+    if (rootCandidate.manifest.lifecycle == PackageLifecycle::RestartRequired) {
+        if (closeLibrary)
+            throw Error("Cannot unload library of '{}': package requires a restart", id);
+        rootCandidate.enabled = false;
+        if (rootCandidate.status == LoadStatus::Loaded)
+            Logger::info(tag, "Package '{}' will be disabled after restart", key);
+        return true;
+    }
     if (rootCandidate.status == LoadStatus::Disabled) {
         rootCandidate.enabled = false;
+        if (closeLibrary && rootCandidate.library) {
+            rootCandidate.closeLibraryOnUnload = true;
+            finalizeUnload(rootCandidate);
+        }
         return true;
     }
     if (rootCandidate.status == LoadStatus::Unloading) {
+        if (closeLibrary)
+            rootCandidate.closeLibraryOnUnload = true;
         finishUnloads();
         return rootCandidate.status == LoadStatus::Disabled;
     }
@@ -786,47 +821,103 @@ bool PackageManager::unload(std::string_view id, bool cascade, NodeId protectedH
     order.push_back(key);
 
     if (nodes_) {
-        std::unordered_set<BlueprintId> removingBlueprints;
-        for (const auto& pkgId : order) {
-            const auto& pkg = candidates_.at(pkgId);
-            if (pkg.compositionBlueprint != InvalidBlueprintId)
-                removingBlueprints.insert(pkg.compositionBlueprint);
-            for (BlueprintId bp : pkg.implementationBlueprints)
-                removingBlueprints.insert(bp);
-        }
-
         std::vector<NodeId> branchesToRetire;
         std::vector<std::pair<std::string, NodeId>> slotsToClear;
 
-        for (NodeId nodeId = 0; nodeId < nodes_->registry.size(); ++nodeId) {
-            const auto* node = nodes_->registry.get(nodeId);
-            if (!node)
-                continue;
-            if (node->kind == NodeKind::Slot && removingBlueprints.contains(node->choice)) {
-                for (const auto& pkgId : order)
-                    if (ownsBlueprint(candidates_.at(pkgId), node->choice))
-                        slotsToClear.emplace_back(pkgId, nodeId);
-            } else if (removingBlueprints.contains(node->bp) ||
-                       removingBlueprints.contains(node->choice) ||
-                       removingBlueprints.contains(node->object.bp)) {
-                branchesToRetire.push_back(nodeId);
+        auto ownerPackage = [&](const Node& node) -> std::string {
+            for (const auto& [candId, cand] : candidates_) {
+                if (cand.status != LoadStatus::Loaded)
+                    continue;
+                if (ownsBlueprint(cand, node.bp) ||
+                    ownsBlueprint(cand, node.choice) ||
+                    ownsBlueprint(cand, node.object.bp))
+                    return candId;
             }
-        }
+            return {};
+        };
 
-        // Verify the active host service will not be retired by this unload.
-        if (protectedHost != InvalidNodeId && nodes_->registry.get(protectedHost)) {
-            for (NodeId branch : branchesToRetire) {
-                const auto closure = nodes_->ops.collectRemovalClosure(branch);
-                if (std::ranges::find(closure, protectedHost) != closure.end())
-                    throw Error("Cannot unload package '{}': it owns or serves the active host service", id);
+        for (;;) {
+            std::unordered_set<BlueprintId> removingBlueprints;
+            for (const auto& pkgId : order) {
+                const auto& pkg = candidates_.at(pkgId);
+                if (pkg.compositionBlueprint != InvalidBlueprintId)
+                    removingBlueprints.insert(pkg.compositionBlueprint);
+                for (BlueprintId bp : pkg.implementationBlueprints)
+                    removingBlueprints.insert(bp);
             }
-            for (const auto& [pkgId, slotId] : slotsToClear) {
-                for (NodeId dependent : nodes_->dependencies.dependents(slotId)) {
-                    const auto closure = nodes_->ops.collectRemovalClosure(dependent);
-                    if (std::ranges::find(closure, protectedHost) != closure.end())
-                        throw Error("Cannot unload package '{}': a slot implementation serves the active host service", id);
+
+            branchesToRetire.clear();
+            slotsToClear.clear();
+
+            for (NodeId nodeId = 0; nodeId < nodes_->registry.size(); ++nodeId) {
+                const auto* node = nodes_->registry.get(nodeId);
+                if (!node)
+                    continue;
+                if (node->kind == NodeKind::Slot && removingBlueprints.contains(node->choice)) {
+                    for (const auto& pkgId : order)
+                        if (ownsBlueprint(candidates_.at(pkgId), node->choice))
+                            slotsToClear.emplace_back(pkgId, nodeId);
+                } else if (removingBlueprints.contains(node->bp) ||
+                           removingBlueprints.contains(node->choice) ||
+                           removingBlueprints.contains(node->object.bp)) {
+                    branchesToRetire.push_back(nodeId);
                 }
             }
+
+            // Collect every node that NodeDependencies would also remove so foreign branches are never dropped silently.
+            std::unordered_set<NodeId> closureNodes;
+            auto recordClosure = [&](NodeId target) {
+                for (NodeId n : nodes_->ops.collectRemovalClosure(target))
+                    closureNodes.insert(n);
+            };
+            for (NodeId branch : branchesToRetire)
+                recordClosure(branch);
+            for (const auto& [pkgId, slotId] : slotsToClear) {
+                for (NodeId dependent : nodes_->dependencies.dependents(slotId))
+                    recordClosure(dependent);
+            }
+
+            if (protectedHost != InvalidNodeId && nodes_->registry.get(protectedHost) &&
+                closureNodes.contains(protectedHost))
+                throw Error("Cannot unload package '{}': it owns or serves the active host service", id);
+
+            std::vector<std::string> extraPackages;
+            for (NodeId nodeId : closureNodes) {
+                const auto* node = nodes_->registry.get(nodeId);
+                if (!node)
+                    continue;
+                const std::string owner = ownerPackage(*node);
+                if (owner.empty())
+                    continue;
+                if (std::ranges::find(order, owner) != order.end())
+                    continue;
+                if (std::ranges::find(extraPackages, owner) == extraPackages.end())
+                    extraPackages.push_back(owner);
+            }
+
+            if (extraPackages.empty())
+                break;
+
+            std::ranges::sort(extraPackages);
+            if (!cascade)
+                throw Error("Cannot unload package '{}': live branches of {} depend on it", id, joined(extraPackages));
+
+            std::vector<std::string> prepend;
+            for (const auto& extra : extraPackages) {
+                for (const auto& dep : dependents(extra, true))
+                    if (std::ranges::find(order, dep) == order.end() &&
+                        std::ranges::find(prepend, dep) == prepend.end())
+                        prepend.push_back(dep);
+                if (std::ranges::find(order, extra) == order.end() &&
+                    std::ranges::find(prepend, extra) == prepend.end())
+                    prepend.push_back(extra);
+            }
+            order.insert(order.begin(), prepend.begin(), prepend.end());
+        }
+
+        for (const auto& pkgId : order) {
+            if (candidates_.at(pkgId).manifest.lifecycle == PackageLifecycle::RestartRequired)
+                throw Error("Cannot unload package '{}': dependent package '{}' requires a restart", id, pkgId);
         }
 
         // Mark packages unloading before triggering user retire hooks.
@@ -834,6 +925,7 @@ bool PackageManager::unload(std::string_view id, bool cascade, NodeId protectedH
             auto& pkg = candidates_.at(pkgId);
             pkg.enabled = false;
             pkg.status = LoadStatus::Unloading;
+            pkg.closeLibraryOnUnload = pkg.closeLibraryOnUnload || closeLibrary;
             pkg.retiringSlots.clear();
             std::erase(loadQueue, &pkg);
         }
@@ -872,9 +964,14 @@ bool PackageManager::unload(std::string_view id, bool cascade, NodeId protectedH
         }
     } else {
         for (const auto& pkgId : order) {
+            if (candidates_.at(pkgId).manifest.lifecycle == PackageLifecycle::RestartRequired)
+                throw Error("Cannot unload package '{}': dependent package '{}' requires a restart", id, pkgId);
+        }
+        for (const auto& pkgId : order) {
             auto& pkg = candidates_.at(pkgId);
             pkg.enabled = false;
             pkg.status = LoadStatus::Unloading;
+            pkg.closeLibraryOnUnload = pkg.closeLibraryOnUnload || closeLibrary;
             std::erase(loadQueue, &pkg);
         }
     }
@@ -954,38 +1051,40 @@ void PackageManager::finalizeUnload(PackageCandidate& candidate) {
 
     removePackageCatalog(candidate.manifest.id);
 
-    // Clear storage hooks of any object blueprint that currently has no live instances,
-    // so no allocate/ops pointer into the unloaded shared library remains in Blueprints.
-    if (candidate.library && nodes_) {
-        std::unordered_set<BlueprintId> liveTypes;
-        for (NodeId nodeId = 0; nodeId < nodes_->registry.size(); ++nodeId) {
-            const auto* node = nodes_->registry.get(nodeId);
-            if (!node)
-                continue;
-            if (node->bp != InvalidBlueprintId)
-                liveTypes.insert(node->bp);
-            if (node->object.bp != InvalidBlueprintId)
-                liveTypes.insert(node->object.bp);
+    // Only close the shared library when explicitly requested (e.g., plugin removal/replacement).
+    // Regular disable keeps the library mapped to avoid dangling C++ vtables/callbacks/RTTI.
+    const bool closedLibrary = candidate.closeLibraryOnUnload && candidate.library != nullptr;
+    if (closedLibrary) {
+        if (nodes_) {
+            std::unordered_set<BlueprintId> liveTypes;
+            for (NodeId nodeId = 0; nodeId < nodes_->registry.size(); ++nodeId) {
+                const auto* node = nodes_->registry.get(nodeId);
+                if (!node)
+                    continue;
+                if (node->bp != InvalidBlueprintId)
+                    liveTypes.insert(node->bp);
+                if (node->object.bp != InvalidBlueprintId)
+                    liveTypes.insert(node->object.bp);
+            }
+            for (BlueprintId bpId = 0; bpId < blueprints.size(); ++bpId) {
+                const auto* bp = blueprints.get(bpId);
+                if (!bp || bp->meta.compose || bp->meta.composeSlot || !bp->meta.allocate)
+                    continue;
+                if (!liveTypes.contains(bpId))
+                    blueprints.clearStorage(bpId);
+            }
         }
-        for (BlueprintId bpId = 0; bpId < blueprints.size(); ++bpId) {
-            const auto* bp = blueprints.get(bpId);
-            if (!bp || bp->meta.compose || bp->meta.composeSlot || !bp->meta.allocate)
-                continue;
-            if (!liveTypes.contains(bpId))
-                blueprints.clearStorage(bpId);
-        }
-    }
 
-    candidate.manifest.implementations.clear();
-
-    if (candidate.library) {
         dlLoader.unload(candidate.library);
         candidate.library = nullptr;
     }
+    candidate.closeLibraryOnUnload = false;
+
+    candidate.manifest.implementations.clear();
 
     candidate.status = LoadStatus::Disabled;
     candidate.diagnostic = {};
-    Logger::info(tag, "Unloaded package '{}'", candidate.manifest.id);
+    Logger::info(tag, "{} package '{}'", closedLibrary ? "Unloaded" : "Disabled", candidate.manifest.id);
 }
 
 size_t PackageManager::finishUnloads() {

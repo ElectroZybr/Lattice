@@ -120,6 +120,7 @@ struct PackageManifest {
 
     /// Library file name or relative path declared in package.toml (empty for data-only packages).
     std::filesystem::path libraryFile;
+    PackageLifecycle lifecycle = PackageLifecycle::Hot;
     bool hasComposition = false;
     bool defaultEnabled = true;
     bool fromManifestFile = false;
@@ -178,6 +179,7 @@ struct PackageCandidate {
     std::filesystem::path libraryPath;
     PackageDiagnostic diagnostic;
     bool enabled = true;
+    bool closeLibraryOnUnload = false;
     BlueprintId compositionBlueprint = InvalidBlueprintId;
     std::vector<BlueprintId> implementationBlueprints;
     /// Slots whose implementation belonged to this package and is retiring during unload.

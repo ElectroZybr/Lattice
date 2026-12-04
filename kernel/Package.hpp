@@ -60,6 +60,22 @@ struct PackageDependency {
 
 inline constexpr size_t maxPackageDependencies = 16;
 
+/// Runtime unload/reload policy declared by a package.
+enum class PackageLifecycle : uint8_t {
+    /// Can be disabled and re-enabled at runtime without restarting the process.
+    Hot,
+    /// Toggling enabled takes effect on next restart; live branches stay intact.
+    RestartRequired,
+};
+
+inline constexpr std::string_view packageLifecycleName(PackageLifecycle lifecycle) noexcept {
+    switch (lifecycle) {
+        case PackageLifecycle::Hot: return "hot";
+        case PackageLifecycle::RestartRequired: return "restart";
+    }
+    return "hot";
+}
+
 /**
  * Package metadata, declared in compose.cpp next to the composition:
  *
@@ -88,6 +104,7 @@ struct Package {
     Version kernelApi = Lattice::kernelApi;
     /// Slot implementations this package provides.
     std::span<const Implementation> implementations{};
+    PackageLifecycle lifecycle = PackageLifecycle::Hot;
 
     /// Declared dependencies (the array is terminated by the first empty id).
     std::span<const PackageDependency> dependencyList() const noexcept {

@@ -20,6 +20,9 @@ PackageInfo PackagesView::buildInfo(const PackageCandidate& candidate) const {
     info.hasLibrary = !candidate.libraryPath.empty();
     info.hasComposition = candidate.manifest.hasComposition;
     info.enabled = candidate.enabled;
+    info.lifecycle = candidate.manifest.lifecycle;
+    info.pendingRestart = (candidate.manifest.lifecycle == PackageLifecycle::RestartRequired) &&
+                          (candidate.enabled != (candidate.status == LoadStatus::Loaded));
     info.status = candidate.status;
     info.diagnostic = candidate.diagnostic;
     info.dependencies = candidate.manifest.dependencies;
@@ -97,6 +100,8 @@ Value PackagesView::toValue(const PackageInfo& info) {
     obj.emplace("hasLibrary", Value{info.hasLibrary});
     obj.emplace("hasComposition", Value{info.hasComposition});
     obj.emplace("enabled", Value{info.enabled});
+    obj.emplace("lifecycle", Value{std::string(packageLifecycleName(info.lifecycle))});
+    obj.emplace("pendingRestart", Value{info.pendingRestart});
     obj.emplace("status", Value{std::string(loadStatusName(info.status))});
     obj.emplace("reason", Value{info.diagnostic.message});
     obj.emplace("diagnosticTarget", Value{info.diagnostic.target});

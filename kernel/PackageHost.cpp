@@ -73,8 +73,13 @@ PackageHost::PackageHost(NodeSystem& nodes, PackageManager& manager, NodeId root
     }, {"path"});
     build.action<std::string, std::optional<bool>>("enable",
         [this](std::string id, std::optional<bool> recursive) {
-            manager_.enable(id, recursive.value_or(false));
+            std::vector<std::string> loaded;
+            manager_.enable(id, recursive.value_or(false), &loaded);
             sync();
+            if (!loaded.empty() && onEnabled_) {
+                onEnabled_(loaded);
+                sync();
+            }
         }, {"id", "recursive"});
     build.action<std::string, std::optional<bool>>("disable",
         [this](std::string id, std::optional<bool> cascade) {
@@ -131,11 +136,18 @@ void PackageHost::ensurePackageNode(const std::string& id) {
         },
         [this, id](const bool& value) -> ParamResult {
             try {
-                if (value)
-                    manager_.enable(id, false);
-                else
+                if (value) {
+                    std::vector<std::string> loaded;
+                    manager_.enable(id, false, &loaded);
+                    sync();
+                    if (!loaded.empty() && onEnabled_) {
+                        onEnabled_(loaded);
+                        sync();
+                    }
+                } else {
                     manager_.unload(id, false, protectedHost());
-                sync();
+                    sync();
+                }
                 return {};
             } catch (const std::exception& error) {
                 return reject(ParamError::Invalid, error.what());
@@ -167,7 +179,14 @@ void PackageHost::updatePackageStatus(const std::string& id) {
     Status::State targetState = Status::State::Offline;
     std::string detail;
 
-    switch (candidate->status) {
+    const bool pendingRestart =
+        candidate->manifest.lifecycle == PackageLifecycle::RestartRequired &&
+        candidate->enabled != (candidate->status == LoadStatus::Loaded);
+
+    if (pendingRestart) {
+        targetState = Status::State::Connecting;
+        detail = "restart required";
+    } else switch (candidate->status) {
         case LoadStatus::Loaded:
             targetState = Status::State::Ready;
             detail = "v" + candidate->manifest.version.str();

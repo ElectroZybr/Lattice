@@ -37,13 +37,17 @@ public:
     uint16_t loadCandidates();
 
     /// Enable and load a package (and its disabled dependencies when `recursive` is true).
-    bool enable(std::string_view id, bool recursive = false);
+    /// When `loaded` is non-null, appends every package id loaded by this call in load order.
+    bool enable(std::string_view id, bool recursive = false, std::vector<std::string>* loaded = nullptr);
 
-    /// Hot-unload a package: retire its branches/slots, unregister blueprints, and close its library.
-    /// Returns true if unloaded immediately, false if waiting for retiring nodes in maintain().
-    bool unload(std::string_view id, bool cascade = false, NodeId protectedHost = InvalidNodeId);
-    bool disable(std::string_view id, bool cascade = false, NodeId protectedHost = InvalidNodeId) {
-        return unload(id, cascade, protectedHost);
+    /// Hot-disable or unload a package: retire its branches/slots and unregister blueprints.
+    /// Keeps the native library mapped unless `closeLibrary` is true (used when removing/replacing a plugin).
+    /// Returns true if completed immediately, false if waiting for retiring nodes in maintain().
+    bool unload(std::string_view id, bool cascade = false, NodeId protectedHost = InvalidNodeId,
+                bool closeLibrary = false);
+    bool disable(std::string_view id, bool cascade = false, NodeId protectedHost = InvalidNodeId,
+                 bool closeLibrary = false) {
+        return unload(id, cascade, protectedHost, closeLibrary);
     }
 
     /// Complete pending unloads once their retiring branches have been collected.

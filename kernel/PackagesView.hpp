@@ -40,6 +40,8 @@ struct PackageInfo {
     bool hasLibrary = false;
     bool hasComposition = false;
     bool enabled = false;
+    PackageLifecycle lifecycle = PackageLifecycle::Hot;
+    bool pendingRestart = false;
     LoadStatus status = LoadStatus::NonChecked;
     PackageDiagnostic diagnostic;
     std::vector<PackageRequirement> dependencies;

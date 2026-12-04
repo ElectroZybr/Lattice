@@ -6,7 +6,10 @@
 #include <csignal>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <Lattice/kernel/ServiceAPI.hpp>
@@ -43,6 +46,7 @@ class Runtime {
     DLLoader dlLoader;
     PackageManager packageManager;
     std::unique_ptr<PackageHost> packageHost;
+    std::vector<StartupEntry> startupEntries_;
     std::atomic<bool> running{true};
     inline static volatile std::sig_atomic_t interrupted = 0;
     
@@ -50,6 +54,9 @@ public:
     Runtime() : packageManager(run_ctx.nodes, dlLoader) {
         root = run_ctx.nodes.factory.folder(InvalidNodeId, "Root");
         packageHost = std::make_unique<PackageHost>(run_ctx.nodes, packageManager, root, &host);
+        packageHost->onEnabled([this](std::span<const std::string> loaded) {
+            buildEnabledStartup(loaded);
+        });
 
         ::NodeBuild node{root, run_ctx.nodes};
         node.globalAction("dumpBlueprints", [this] { run_ctx.blueprints.dumpTree(); });
@@ -293,6 +300,7 @@ private:
 
     std::vector<StartupBranch> build(const StartupConfig& config) {
         LogScope scope(tag, "<b>System build</>");
+        startupEntries_ = config.entries();
 
         std::vector<StartupBranch> branches;
         auto batch = run_ctx.nodes.builder.begin();
@@ -329,6 +337,57 @@ private:
         host = startupHost;
         scope.finish("<ok>Build finished</>");
         return branches;
+    }
+
+    void buildEnabledStartup(std::span<const std::string> loaded) {
+        if (startupEntries_.empty() || loaded.empty())
+            return;
+
+        std::unordered_map<std::string, BlueprintId> loadedByName;
+        for (const auto& id : loaded) {
+            const auto* candidate = packageManager.findCandidate(id);
+            if (!candidate || candidate->compositionBlueprint == InvalidBlueprintId)
+                continue;
+            const BlueprintId bp = candidate->compositionBlueprint;
+            loadedByName.emplace(run_ctx.blueprints.require(bp).name, bp);
+            loadedByName.try_emplace(candidate->manifest.id, bp);
+        }
+        if (loadedByName.empty())
+            return;
+
+        auto hasActiveBranch = [&](BlueprintId bp, std::string_view name) {
+            for (NodeId child : run_ctx.nodes.registry.children(root)) {
+                const auto& node = run_ctx.nodes.registry.require(child);
+                if (node.state != NodeState::Retiring && node.bp == bp && node.name == name)
+                    return true;
+            }
+            return false;
+        };
+
+        std::vector<StartupBranch> branches;
+        auto batch = run_ctx.nodes.builder.begin();
+        for (const auto& entry : startupEntries_) {
+            if (!entry.enabled || entry.host)
+                continue;
+
+            const auto found = loadedByName.find(entry.type);
+            if (found == loadedByName.end())
+                continue;
+
+            const BlueprintId blueprint = found->second;
+            if (hasActiveBranch(blueprint, entry.name))
+                continue;
+
+            const NodeId node = batch.add(root, blueprint, entry.name);
+            branches.push_back({node, entry.type, entry.name, false});
+        }
+        if (branches.empty())
+            return;
+
+        batch.commit();
+        loadStartup(branches);
+        for (const auto& branch : branches)
+            startService(branch);
     }
 
     void startService(const StartupBranch& branch) {

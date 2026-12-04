@@ -1,6 +1,8 @@
 #pragma once
 
+#include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -21,6 +23,8 @@ class PackageManager;
 /// (base TOML -> user YAML overrides -> TOML variant export) work with no extra persistence code.
 class LT_API PackageHost {
 public:
+    using EnabledCallback = std::function<void(std::span<const std::string>)>;
+
     PackageHost(NodeSystem& nodes, PackageManager& manager, NodeId root, const NodeId* hostBranch = nullptr);
     ~PackageHost();
 
@@ -28,6 +32,9 @@ public:
     PackageHost& operator=(const PackageHost&) = delete;
 
     NodeId node() const noexcept { return packagesNode_; }
+
+    /// Called after one or more packages transition to Loaded through PackageHost.
+    void onEnabled(EnabledCallback callback) { onEnabled_ = std::move(callback); }
 
     /// Synchronize child `Package:<id>` nodes and their statuses with PackageManager.
     void sync();
@@ -54,6 +61,7 @@ private:
     NodeId packagesNode_ = InvalidNodeId;
     BlueprintId entryType_ = InvalidBlueprintId;
     std::unordered_map<std::string, NodeId> entryNodes_;
+    EnabledCallback onEnabled_;
 };
 
 } // namespace Lattice
