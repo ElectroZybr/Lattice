@@ -49,6 +49,15 @@ struct TreeMoveMutation {
   uint64_t newBeforeGeneration = 0;
 };
 
+struct TableCellMutation {
+  NodeId node = InvalidNodeId;
+  uint64_t generation = 0;
+  int64_t row = 0;
+  std::string column;
+  Value before;
+  Value after;
+};
+
 struct CustomMutation {
   NodeId owner = InvalidNodeId;
   uint64_t generation = 0;
@@ -69,8 +78,8 @@ struct GroupCommit {};
 struct GroupCancel {};
 
 using MutationEvent =
-    std::variant<ParamMutation, TreeMoveMutation, CustomMutation, GroupBegin,
-                 GroupCommit, GroupCancel>;
+    std::variant<ParamMutation, TreeMoveMutation, TableCellMutation,
+                 CustomMutation, GroupBegin, GroupCommit, GroupCancel>;
 
 /**
  * Runtime mutation hook and transaction boundaries, with zero policy or history

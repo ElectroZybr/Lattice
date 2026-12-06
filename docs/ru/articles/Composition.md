@@ -388,13 +388,45 @@ link.status(link->status);          // узел показывает стату�
 ```cpp
 terminal.param("prompt", terminal->style().prompt);     // значение внутри объекта
 cli.globalAction("cd", &CLI::changeDirectory, {"path"}); // void(ActionContext&, std::string)
-Lattice::exportTable(atoms);                            // view / addRow для Table
+Lattice::exportTable(atoms);                            // view, addRow, columns, rows, set для Table
+Lattice::exportTable(owner, adapter);                   // те же действия через адаптер std::shared_ptr<Table>
 ```
 
 Метод может принимать `ActionContext&` первым параметром: остальные параметры становятся
 аргументами действия. У каждого аргумента обязательное имя — последний параметр (`{"path"}`),
 по одному на аргумент, число проверяет компилятор. Инструменты показывают имена, не типы. `globalAction` виден из корня runtime, но принадлежит объекту и
 снимается при его retirement. `Table` — обычный контракт: сам ничего не регистрирует.
+Аргумент типа `Value` принимает любое значение: его форма в `argumentTypes` — пустой `Value{}`,
+потребитель передаёт то, что разобрал сам (CLI — по виду текста, Wgui — по форме ячейки).
+
+### Ячейки таблицы как значения
+
+Ячейка читается и пишется значением без знания её C++-типа: `Table::cell(column, row)` и
+`Table::set(column, row, value)`. Перевод задаёт `CellTraits<T>`: в ядре — для `bool`, целых
+(с проверкой диапазона), `float`/`double`, `std::string`, `std::array<char, N>` (текст) и
+`glm::vec2/3/4` (вектор или массив чисел). Свой тип объявляет перевод рядом с собой, до первого
+`tableType<T>()`: тип колонки запоминает его при создании. Колонка без перевода остаётся
+байтами, `cell`/`set` её отклоняют.
+
+```cpp
+template<>
+struct Lattice::CellTraits<Data::Color> {          // рядом с Data::Color
+    static Value toValue(const Data::Color&);      // "#rrggbb"
+    static Data::Color fromValue(const Value&);    // исключение с понятным текстом
+};
+
+table.set(table.findColumn("color").value(), 2, Value{"#ff8800"}); // через write(): проверки таблицы те же
+```
+
+`exportTable` даёт потребителю окно таблицы значениями (через виртуальные `columnReadable`, `columnEditable`, `cell`, `readRows`, так что работают и не-плоские таблицы с отложенным/пакетным чтением); действия выполняются там, где экспорты объекта (`executeOn`):
+
+| Действие | Результат |
+| --- | --- |
+| `columns` | `[{name, type, readable, editable}]` |
+| `rows(first, count)` | `{total, rows: [[ячейка…]…]}`, ячейка без перевода — пустой `Value{}` |
+| `set(row, column, value)` | ячейка из значения (`Table::set`); при наличии подписчика `Mutations` публикует `TableCellMutation` на потоке вызывающего |
+
+Потоковый потребитель с `ActionView` может дополнительно вызывать `Table::readBinaryWindow(first, count, out, stamp)` (формат колонок `BinaryColumnType` с 8-байтным выравниванием); по умолчанию возвращает `false`, адаптеры переопределяют при поддержке неблокирующего бинарного снимка.
 
 ## Правила и свой сеттер параметра
 
@@ -425,7 +457,9 @@ space.param("shape", &Domain::text, [](Domain& domain, const std::string& text) 
   `void` не принимается, чтобы отказ не был тихим. С `executeOn` он выполняется в потоке
   владельца, а отказ по правилам туда не заходит.
 * `ExportsView::rules(id)` отдаёт правила инструментам (help, GUI): диапазон, выбор,
-  длину и признак своего сеттера.
+  длину, признак своего сеттера и мягкий замок `locked`.
+* `.locked()` помечает экспорт (параметр или действие, например `set` таблицы) как не предназначенный для случайной правки, не блокируя `Exports::set`; переключение в runtime — `ExportsView::setLocked(id, bool)` с уведомлением `ParamChange::Lock`.
+* `.unit(std::string_view)` / `.unit(uint16_t)` привязывает к экспорту компактный интернированный `uint16_t` идентификатор единицы измерения (`0` — безразмерный); `ExportsView::unitSymbol(...)` возвращает исходную метку, а семантика и переводы единиц живут у потребителя.
 * Параметр без правил и потока остаётся указателем на поле: ни памяти, ни проверок сверх
   приведения типа. Цена записи — в бенче `Lattice.bench Exports`.
 
@@ -487,7 +521,7 @@ view.link(reload, "/Graphics/main/rebuild");            // действие: в�
   внешний lifecycle и move-only capabilities.
 - `tests/NodeContext_tests.cpp` — низкоуровневые роли и разрешение scopes.
 - `tests/Service_tests.cpp` — сервис обычного объекта, idle/host, retirement и откат.
-- `tests/Table_tests.cpp` — `Table` без экспортов и `exportTable` в композиции.
+- `tests/Table_tests.cpp` — `Table` без экспортов, `exportTable` в композиции, ячейки как значения (`cell`/`set`, `columns`/`rows`/`set`).
 - `tests/ExportLinks_tests.cpp` — ссылки параметров и действий, цепочка, круг, отказы, неоднозначное имя,
   оборванная ссылка, `follows`.
 - `tests/ParamRules_tests.cpp` — правила, отказы, свой сеттер, поток владельца, запись
@@ -529,6 +563,7 @@ Serialization мог сохранить заданное пользовател�
 * При наличии подписчика `Exports` (`set`, `link`, `unlink`, `changeRange`, а также переключения `Focus` и `Slot`)
   публикует `ParamMutation` со снимками `before`/`after`; отказы валидации и каскадные `ParamChange::Follow` не публикуются.
 * `Builder::move` публикует `TreeMoveMutation` со старой и новой позициями (`oldParent`, `oldBefore`, `newParent`, `newBefore`).
+* Действие `set` из `exportTable` публикует `TableCellMutation` (`node`, `generation`, `row`, `column`, `before`, `after`) после возврата из `executeOn`.
 * Инфраструктурный код объединяет серию правок в транзакцию с категорией через `mutations.group(label, category)`
   (с `.commit()` / `.cancel()`), временно отключает запись при загрузке (`mutations.suppress()`) или добавляет
   собственный обратимый шаг (`mutations.record(CustomMutation{...})`).

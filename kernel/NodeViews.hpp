@@ -199,10 +199,30 @@ public:
     return nodeSystem_->choices.pending();
   }
 
-  /// Rules of a param (range, choices, length, own setter); empty when it has
-  /// none.
+  /// Rules of a param (range, choices, length, own setter, locked); empty when
+  /// it has none.
   Lattice::ParamRules rules(Lattice::ExportId id) const {
     return nodeSystem_->exports.rules(id);
+  }
+
+  uint16_t unit(Lattice::ExportId id) const noexcept {
+    return nodeSystem_->exports.unit(id);
+  }
+
+  std::string_view unitSymbol(uint16_t unitId) const noexcept {
+    return nodeSystem_->exports.unitSymbol(unitId);
+  }
+
+  std::string_view unitSymbol(Lattice::ExportId id) const noexcept {
+    return nodeSystem_->exports.unitSymbol(nodeSystem_->exports.unit(id));
+  }
+
+  bool locked(Lattice::ExportId id) const noexcept {
+    return nodeSystem_->exports.locked(id);
+  }
+
+  Lattice::ParamResult setLocked(Lattice::ExportId id, bool value) const {
+    return nodeSystem_->exports.setLocked(id, value);
   }
 
   /// Override a declared numeric range, optionally applying a numeric value in

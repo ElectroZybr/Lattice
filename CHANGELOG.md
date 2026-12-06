@@ -4,6 +4,14 @@
 
 ## Не выпущено
 
+- **добавлено** Интернированные единицы измерения экспортов: `ParamBuild::unit(std::string_view | uint16_t)`, `Exports::internUnit`/`unitSymbol`/`unitCount`/`unit`/`setUnit`, `ExportsView::unit`/`unitSymbol`, `ParamRules::unit`.
+- **добавлено** Мягкий замок экспортов: `Export::locked`, `ParamBuild::locked()`, `Exports::lock`/`setLocked`/`locked`, `ExportsView::locked`/`setLocked`, `ParamRules::locked`, `ParamChange::Lock`.
+- **добавлено** `Lattice::BinaryColumnType` и виртуальный `Table::readBinaryWindow(first, count, out, stamp)` для неблокирующего бинарного чтения окна таблицы со штампом изменений.
+- **добавлено** Виртуальные `Table::columnReadable`, `Table::columnEditable`, `Table::cell`, `Table::readRows(first, count)` для пакетного чтения не-плоских таблиц и перегрузка `exportTable(owner, std::shared_ptr<Table>)` для адаптеров над внешним объектом.
+- **добавлено** Ячейки таблицы как значения: `CellTraits<T>` (стандартные типы в ядре, свои — рядом с типом), `Table::cell`/`Table::set`, действия `columns`, `rows(first, count)` и `set(row, column, value)` в `exportTable` (при наличии подписчика `Mutations` публикует `TableCellMutation` на потоке вызывающего); аргумент действия типа `Value` принимает любое значение.
+- **исправлено** `Table::writeElement` по умолчанию присваивает ячейку её типом (`TableType::assign`), а не копирует байты: `BasicTable` со строковыми колонками пишется через `Table::write` корректно.
+- **сломано** `TableType` сравнивается по имени и раскладке, а не всеми полями; в нём появились `assign`, `read`, `write`.
+
 - **добавлено** Хук мутаций ядра (`Mutations`, `MutationsView`, `NodeBuild::mutations()`): события `ParamMutation` (со снимками `before`/`after` для явных записей, ссылок, диапазонов, `Focus` и `Slot`), `TreeMoveMutation` из `Builder::move`, `CustomMutation`, границы транзакций `GroupScope` (`commit`/`cancel`) и `SuppressScope` — при отсутствии подписчика горячий путь записи не читает прежнее состояние.
 - **добавлено** Пакетный менеджер ядра (`PackageManager`, `PackagesView`, `PackageHost`): метаданные `description`, `author`, `license`, `homepage` в `Lattice::Package` и `package.toml`, поддержка data-only пакетов и `enabled = false` без открытия `.so`, горячая загрузка и выгрузка пакетов (`enable`, `unload`, `finishUnloads` в `NodeOps::maintain()` с удалением из `Blueprints`, очисткой слотов и `dlclose`), `NodeBuild::packages()` и системный узел `Packages` с дочерними `Package:<id>` (обычный параметр `enabled` для стандартных слоёв конфигурации).
 

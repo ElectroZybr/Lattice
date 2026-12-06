@@ -89,11 +89,22 @@ public:
 
   template <typename T> void present(const T &&) = delete;
 
+  void recordMutation(MutationEvent event) {
+    mutations_.push_back(std::move(event));
+  }
+
   std::span<const ActionOutput> output() const noexcept { return output_; }
 
 private:
+  friend class Exports;
+
+  std::vector<MutationEvent> takeMutations() noexcept {
+    return std::exchange(mutations_, {});
+  }
+
   NodeId node_ = InvalidNodeId;
   std::vector<ActionOutput> output_;
+  std::vector<MutationEvent> mutations_;
 };
 
 struct Action {
@@ -129,11 +140,24 @@ struct Export {
   bool linked = false;
   /// A param asking a question (Exports::await) until a value is written.
   bool awaiting = false;
+  /// Soft guard: not intended for casual editing (unlockable via setLocked).
+  bool locked = false;
+  /// Opaque unit identifier (0 = unitless); interpretation lives outside the
+  /// kernel.
+  uint16_t unit = 0;
 };
 
 /// Set — a write, Link — a link was put (the value is the target's now), Follow
-/// — the value came by a link.
-enum class ParamChange : uint8_t { Set, Reset, Remove, Link, Follow, Range };
+/// — the value came by a link, Lock — locked state toggled.
+enum class ParamChange : uint8_t {
+  Set,
+  Reset,
+  Remove,
+  Link,
+  Follow,
+  Range,
+  Lock
+};
 
 /// Where an export points: `scene = &bg`. A broken link (its target is gone)
 /// keeps the name and the last value.
@@ -590,6 +614,8 @@ template <typename T> struct AccessorParam final : ParamState {
 
 class Exports {
   std::vector<Export> exports_;
+  std::vector<std::string> unitSymbols_;
+  std::unordered_map<std::string, uint16_t> unitSymbolIds_;
   std::vector<Param> params_;
   std::vector<Action> actions_;
   std::unordered_map<ExportId, std::unique_ptr<ParamState>> states_;
@@ -905,7 +931,77 @@ public:
   /// Rules of a param for tools; empty when it has none.
   ParamRules rules(ExportId id) const {
     const auto it = states_.find(id);
-    return it == states_.end() ? ParamRules{} : it->second->rules();
+    ParamRules result =
+        it == states_.end() ? ParamRules{} : it->second->rules();
+    result.locked = locked(id);
+    result.unit = unit(id);
+    return result;
+  }
+
+  /// Intern a unit symbol string into a compact 1-based uint16_t id (0 =
+  /// unitless/empty).
+  uint16_t internUnit(std::string_view symbol) {
+    if (symbol.empty())
+      return 0u;
+    const std::string key(symbol);
+    if (const auto it = unitSymbolIds_.find(key); it != unitSymbolIds_.end())
+      return it->second;
+    if (unitSymbols_.size() >= std::numeric_limits<uint16_t>::max())
+      throw Exception<Exports>("Too many interned unit symbols");
+    const uint16_t id = static_cast<uint16_t>(unitSymbols_.size() + 1);
+    unitSymbols_.push_back(key);
+    unitSymbolIds_.emplace(unitSymbols_.back(), id);
+    return id;
+  }
+
+  /// Interned unit symbol for a unit id, or empty view if unitless/unknown.
+  std::string_view unitSymbol(uint16_t unitId) const noexcept {
+    if (unitId == 0u || unitId > unitSymbols_.size())
+      return {};
+    return unitSymbols_[unitId - 1];
+  }
+
+  uint16_t unitCount() const noexcept {
+    return static_cast<uint16_t>(unitSymbols_.size());
+  }
+
+  /// Opaque unit id attached to an export (0 = unitless).
+  uint16_t unit(ExportId id) const noexcept {
+    return live(id) ? exports_[id].unit : uint16_t{0};
+  }
+
+  /// Attach an opaque unit id to an export during composition.
+  void setUnit(ExportId id, uint16_t unitId) {
+    if (live(id))
+      exports_[id].unit = unitId;
+  }
+
+  /// Intern and attach a unit symbol to an export during composition.
+  void setUnit(ExportId id, std::string_view symbol) {
+    if (live(id))
+      exports_[id].unit = internUnit(symbol);
+  }
+
+  /// Whether an export (param or action) is marked locked as a soft guard.
+  bool locked(ExportId id) const noexcept {
+    return live(id) && exports_[id].locked;
+  }
+
+  /// Set initial locked state during composition (without notifying observers).
+  void lock(ExportId id, bool value = true) {
+    if (live(id))
+      exports_[id].locked = value;
+  }
+
+  /// Toggle locked state of an export at runtime and notify observers.
+  ParamResult setLocked(ExportId id, bool value) {
+    if (!live(id))
+      return reject(ParamError::Invalid, std::format("no export #{}", id));
+    if (exports_[id].locked == value)
+      return {};
+    exports_[id].locked = value;
+    notify(id, ParamChange::Lock);
+    return {};
   }
 
   std::optional<ParamRange> rangeOverride(ExportId id) const {
@@ -956,37 +1052,43 @@ public:
     const size_t slot = actions_.size();
 
     using Callback = std::decay_t<F>;
+    auto inner = [callback = Callback(std::forward<F>(callback))](
+                     ActionContext &context,
+                     std::span<const Value> arguments) mutable {
+      constexpr size_t required = requiredArgumentCount<Args...>();
+      if (arguments.size() < required || arguments.size() > sizeof...(Args)) {
+        if constexpr (required == sizeof...(Args)) {
+          throw Exception<Action>("Expected {} arguments, received {}",
+                                  required, arguments.size());
+        } else {
+          throw Exception<Action>("Expected {} to {} arguments, received {}",
+                                  required, sizeof...(Args), arguments.size());
+        }
+      }
+
+      invokeCallback<Args...>(callback, context, arguments,
+                              std::index_sequence_for<Args...>{});
+    };
+    const Executor *run = executor(owner);
     actions_.push_back(
         {.invoke =
-             [callback = Callback(std::forward<F>(callback))](
+             [this, run, inner = std::move(inner)](
                  ActionContext &context,
                  std::span<const Value> arguments) mutable {
-               constexpr size_t required = requiredArgumentCount<Args...>();
-               if (arguments.size() < required ||
-                   arguments.size() > sizeof...(Args)) {
-                 if constexpr (required == sizeof...(Args)) {
-                   throw Exception<Action>("Expected {} arguments, received {}",
-                                           required, arguments.size());
-                 } else {
-                   throw Exception<Action>(
-                       "Expected {} to {} arguments, received {}", required,
-                       sizeof...(Args), arguments.size());
-                 }
+               if (run)
+                 run->call([&] { inner(context, arguments); });
+               else
+                 inner(context, arguments);
+               if (mutations_ && mutations_->recording()) {
+                 for (auto &event : context.takeMutations())
+                   mutations_->emit(event);
+               } else {
+                 (void)context.takeMutations();
                }
-
-               invokeCallback<Args...>(callback, context, arguments,
-                                       std::index_sequence_for<Args...>{});
              },
          .argumentTypes = {argumentType<Args>()...},
          .argumentNames = {names.names.begin(), names.names.end()},
          .requiredArguments = requiredArgumentCount<Args...>()});
-    if (const Executor *run = executor(owner))
-      actions_.back().invoke = [run,
-                                invoke = std::move(actions_.back().invoke)](
-                                   ActionContext &context,
-                                   std::span<const Value> arguments) mutable {
-        run->call([&] { invoke(context, arguments); });
-      };
 
     return record(owner, name, ExportKind::Action, slot);
   }
@@ -1523,7 +1625,10 @@ private:
   template <typename T> static Value argumentType() {
     using U = typename OptionalArgument<std::remove_cvref_t<T>>::Type;
 
-    if constexpr (std::is_same_v<U, std::string>)
+    if constexpr (std::is_same_v<U, Value>)
+      return Value{}; // any value: an empty string pointer, the consumer passes
+                      // what it parsed
+    else if constexpr (std::is_same_v<U, std::string>)
       return Value{std::string{}};
     else if constexpr (std::is_same_v<U, bool>)
       return Value{false};
@@ -1548,7 +1653,12 @@ private:
       using ValueType = typename OptionalArgument<U>::Type;
       if (index >= arguments.size())
         return std::nullopt;
-      return U{arguments[index].as<ValueType>()};
+      if constexpr (std::is_same_v<ValueType, Value>)
+        return U{arguments[index]};
+      else
+        return U{arguments[index].as<ValueType>()};
+    } else if constexpr (std::is_same_v<U, Value>) {
+      return arguments[index];
     } else {
       return arguments[index].as<U>();
     }
@@ -1625,6 +1735,25 @@ public:
   /// thread.
   ParamBuild &setter(std::function<ParamResult(const T &)> apply) {
     typed().setter = std::move(apply);
+    return *this;
+  }
+
+  /// Attach an opaque unit identifier (0 = unitless) to this param.
+  ParamBuild &unit(uint16_t unitId) {
+    exports_->setUnit(id_, unitId);
+    return *this;
+  }
+
+  /// Intern and attach a unit symbol to this param.
+  ParamBuild &unit(std::string_view symbol) {
+    exports_->setUnit(id_, symbol);
+    return *this;
+  }
+
+  /// Mark this param as locked by default (soft guard; unlockable via
+  /// setLocked).
+  ParamBuild &locked(bool value = true) {
+    exports_->lock(id_, value);
     return *this;
   }
 
