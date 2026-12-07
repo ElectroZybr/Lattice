@@ -8,6 +8,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -166,6 +167,7 @@ enum class ParamChange : uint8_t {
 struct ExportLink {
   ExportId target = InvalidExportId;
   std::string name;
+  int8_t component = -1; // -1 = whole value, 0..3 = .x/.y/.z/.w
 };
 
 struct ResolvedExport {
@@ -325,11 +327,92 @@ template <typename T> struct PlainParam {
   }
   // No buffers here: the canary -fstack-protector-strong would add costs more
   // than the write.
+  // No buffers here: the canary -fstack-protector-strong would add costs more
+  // than the write.
   [[gnu::no_stack_protector]] static ParamResult set(void *object,
                                                      const Value &value) {
     return convert(*static_cast<T *>(object), value);
   }
 };
+
+inline int8_t parseComponentSuffix(std::string_view &name) noexcept {
+  if (name.size() < 3 || name[name.size() - 2] != '.')
+    return -1;
+  switch (name.back()) {
+  case 'x':
+    name.remove_suffix(2);
+    return 0;
+  case 'y':
+    name.remove_suffix(2);
+    return 1;
+  case 'z':
+    name.remove_suffix(2);
+    return 2;
+  case 'w':
+    name.remove_suffix(2);
+    return 3;
+  default:
+    return -1;
+  }
+}
+
+inline bool coerceLinkValue(const Value &raw, int8_t component,
+                            size_t destIndex, Value &out, std::string &reason) {
+  Value extracted;
+  const Value *src = &raw;
+  if (component >= 0) {
+    if (raw.is<glm::vec2>() && component < 2)
+      extracted = Value{static_cast<double>(raw.get<glm::vec2>()[component])};
+    else if (raw.is<glm::vec3>() && component < 3)
+      extracted = Value{static_cast<double>(raw.get<glm::vec3>()[component])};
+    else if (raw.is<glm::vec4>() && component < 4)
+      extracted = Value{static_cast<double>(raw.get<glm::vec4>()[component])};
+    else {
+      reason = std::format("{} has no component '.{}'", valueKind(raw),
+                           "xyzw"[component]);
+      return false;
+    }
+    src = &extracted;
+  }
+
+  if (src->index() == destIndex) {
+    out = *src;
+    return true;
+  }
+
+  static const size_t intIndex = Value{int64_t{0}}.index();
+  static const size_t doubleIndex = Value{0.0}.index();
+  static const size_t boolIndex = Value{false}.index();
+
+  if (src->index() == intIndex && destIndex == doubleIndex) {
+    out = Value{static_cast<double>(src->get<int64_t>())};
+    return true;
+  }
+  if (src->index() == doubleIndex && destIndex == intIndex) {
+    const double d = src->get<double>();
+    if (!std::isfinite(d)) {
+      reason = "non-finite number cannot convert to integer";
+      return false;
+    }
+    const double rounded = std::round(d);
+    if (rounded < -9223372036854775808.0 || rounded >= 9223372036854775808.0) {
+      reason = "number out of integer range";
+      return false;
+    }
+    out = Value{static_cast<int64_t>(std::llround(d))};
+    return true;
+  }
+  if (src->index() == boolIndex && destIndex == intIndex) {
+    out = Value{int64_t{src->get<bool>() ? 1 : 0}};
+    return true;
+  }
+  if (src->index() == boolIndex && destIndex == doubleIndex) {
+    out = Value{src->get<bool>() ? 1.0 : 0.0};
+    return true;
+  }
+  reason = "incompatible types";
+  return false;
+}
 
 } // namespace detail
 
@@ -629,12 +712,18 @@ class Exports {
   /// follows it.
   struct Links {
     ExportLink link;
+    size_t valueIndex = std::variant_npos;
     std::vector<ExportId> followers;
     /// A linked action's own call, back when the link ends: its slot calls the
     /// target meanwhile.
     std::function<void(ActionContext &, std::span<const Value>)> own;
   };
   std::unordered_map<ExportId, Links> links_;
+  std::vector<ExportId> brokenLinks_;
+  std::atomic<bool> hasDirty_{false};
+  mutable std::mutex dirtyMutex_;
+  std::vector<ExportId> dirty_;
+  std::vector<ExportId> flushScratch_;
 
   const Executor *executor(NodeId owner) const {
     const auto it = executors_.find(owner);
@@ -1192,23 +1281,95 @@ public:
     callback(context, arguments);
   }
 
+  /// Convert `source` (optionally extracting `.x/.y/.z/.w` `component`) into
+  /// `destSample`'s value type when compatible; returns nullopt otherwise.
+  static std::optional<Value> coerceLinkValue(const Value &source,
+                                              int8_t component,
+                                              const Value &destSample) {
+    Value out;
+    std::string reason;
+    if (!detail::coerceLinkValue(source, component, destSample.index(), out,
+                                 reason))
+      return std::nullopt;
+    return out;
+  }
+
+  /// Mark an export whose underlying state changed outside `Exports::set` (e.g.
+  /// a read-only simulation counter updated from a worker thread). Thread-safe.
+  void markChanged(ExportId id) {
+    if (id == InvalidExportId)
+      return;
+    std::lock_guard lock(dirtyMutex_);
+    if (std::ranges::find(dirty_, id) == dirty_.end())
+      dirty_.push_back(id);
+    hasDirty_.store(true, std::memory_order_release);
+  }
+
+  /// Drain marked exports on the host thread, notifying observers and pushing
+  /// updated values to any followers. Fast no-op when nothing changed.
+  void flushChanged() {
+    if (!hasDirty_.load(std::memory_order_acquire)) [[likely]]
+      return;
+    std::vector<ExportId> batch;
+    {
+      std::lock_guard lock(dirtyMutex_);
+      batch.swap(flushScratch_);
+      batch.clear();
+      batch.swap(dirty_);
+      hasDirty_.store(false, std::memory_order_release);
+    }
+    for (const ExportId id : batch) {
+      if (!live(id) || exports_[id].kind != ExportKind::Param)
+        continue;
+      const bool linked = exports_[id].linked;
+      if (!linked && observers_.empty())
+        continue;
+      const Value current = value(id);
+      notify(id, ParamChange::Follow);
+      if (linked)
+        push(id, current);
+    }
+    batch.clear();
+    std::lock_guard lock(dirtyMutex_);
+    if (flushScratch_.capacity() < batch.capacity())
+      flushScratch_ = std::move(batch);
+  }
+
+  bool hasBrokenLinks() const noexcept { return !brokenLinks_.empty(); }
+  std::span<const ExportId> brokenLinks() const noexcept {
+    return brokenLinks_;
+  }
+
   /// Point `from` at `to` of the same kind: a param takes its value from now
   /// on, an action forwards calls to it. A write of its own (set) ends a
   /// param's link; the name is what tools show (`&bg`), the target's by
   /// default.
-  ParamResult link(ExportId from, ExportId to, std::string_view name = {}) {
-    return connect(from, to, name, true);
+  ParamResult link(ExportId from, ExportId to, std::string_view name = {},
+                   int8_t component = -1) {
+    return connect(from, to, name, true, nullptr, component);
   }
 
   ParamResult linkRange(ExportId from, ExportId to, std::string_view name,
-                        const std::optional<ParamRange> &range) {
-    return connect(from, to, name, true, &range);
+                        const std::optional<ParamRange> &range,
+                        int8_t component = -1) {
+    return connect(from, to, name, true, &range, component);
   }
 
   /// A link the declaration brings (composition or ephemeral startup override):
   /// no observer hears it, it is not an edit.
-  ParamResult follow(ExportId from, ExportId to, std::string_view name = {}) {
-    return connect(from, to, name, false);
+  ParamResult follow(ExportId from, ExportId to, std::string_view name = {},
+                     int8_t component = -1) {
+    return connect(from, to, name, false, nullptr, component);
+  }
+
+  /// Reconnect a previously valid broken link once its target exists again:
+  /// updates followers and observers with `ParamChange::Follow`.
+  ParamResult reconnect(ExportId from, ExportId to, std::string_view name = {},
+                        int8_t component = -1) {
+    ParamResult result = connect(from, to, name, false, nullptr, component);
+    if (result && live(from) && exports_[from].kind == ExportKind::Param)
+      notify(from, ParamChange::Follow);
+    return result;
   }
 
   /// End the link of `id`, keeping the value it has: Set to observers, the
@@ -1408,11 +1569,14 @@ private:
 
   /// End what `id` follows, keeping its value; false when it followed nothing.
   bool detach(ExportId id) {
+    if (!brokenLinks_.empty())
+      std::erase(brokenLinks_, id);
     if (id >= exports_.size() || !exports_[id].linked)
       return false;
     const auto it = links_.find(id);
     if (it == links_.end() || it->second.link.name.empty())
       return false;
+    it->second.valueIndex = std::variant_npos;
     const ExportId target = std::exchange(it->second.link, {}).target;
     restore(id, it->second);
     if (target != InvalidExportId)
@@ -1478,8 +1642,26 @@ private:
     for (const ExportId follower : followers) {
       if (!live(follower))
         continue;
+      const auto fit = links_.find(follower);
+      if (fit == links_.end())
+        continue;
+      const int8_t comp = fit->second.link.component;
+      const size_t destIndex = fit->second.valueIndex;
+      Value converted;
+      const Value *applied = &value;
+      if (comp >= 0 || value.index() != destIndex) {
+        std::string reason;
+        if (!detail::coerceLinkValue(value, comp, destIndex, converted,
+                                     reason)) {
+          Logger::warning("Exports",
+                          "'{}' does not take the value of '{}' it follows: {}",
+                          exports_[follower].name, exports_[id].name, reason);
+          continue;
+        }
+        applied = &converted;
+      }
       const Param &param = params_[exports_[follower].slot];
-      if (const auto result = param.set(param.object, value); !result) {
+      if (const auto result = param.set(param.object, *applied); !result) {
         Logger::warning("Exports",
                         "'{}' does not take the value of '{}' it follows: {}",
                         exports_[follower].name, exports_[id].name,
@@ -1488,7 +1670,7 @@ private:
       }
       answered(follower);
       notify(follower, ParamChange::Follow);
-      push(follower, value);
+      push(follower, *applied);
     }
   }
 
@@ -1512,7 +1694,8 @@ private:
 
   ParamResult connect(ExportId from, ExportId to, std::string_view name,
                       bool announce,
-                      const std::optional<ParamRange> *range = nullptr) {
+                      const std::optional<ParamRange> *range = nullptr,
+                      int8_t component = -1) {
     if (!live(from) || !live(to))
       return refuseLink(std::format("no export #{}", live(from) ? to : from));
     const auto &source = exports_[from];
@@ -1520,6 +1703,8 @@ private:
     if (range && source.kind != ExportKind::Param)
       return reject(ParamError::Type,
                     "range requires an active numeric parameter");
+    if (component >= 0 && source.kind != ExportKind::Param)
+      return refuseLink("component link requires a parameter");
     if (source.kind != target.kind)
       return refuseLink(std::format("'{}' and '{}' are not of one kind",
                                     source.name, target.name));
@@ -1534,13 +1719,18 @@ private:
     std::string exportName;
     ParamSnapshot before;
     Value value;
+    size_t destIndex = std::variant_npos;
     if (source.kind == ExportKind::Param) {
       writable(from);
-      value = this->value(to);
-      if (const Value own = this->value(from); own.index() != value.index())
-        return refuseLink(std::format("'{}' is {}, '{}' is {}", source.name,
+      const Value rawTarget = this->value(to);
+      const Value own = this->value(from);
+      destIndex = own.index();
+      std::string reason;
+      if (!detail::coerceLinkValue(rawTarget, component, destIndex, value,
+                                   reason))
+        return refuseLink(std::format("'{}' is {}, '{}' is {}: {}", source.name,
                                       detail::valueKind(own), target.name,
-                                      detail::valueKind(value)));
+                                      detail::valueKind(rawTarget), reason));
       if (record) {
         owner = source.owner;
         ownerGen = ownerGeneration(owner);
@@ -1560,7 +1750,9 @@ private:
     detach(from);
     auto &links = links_[from];
     links.link = {
-        to, std::string(name.empty() ? std::string_view{target.name} : name)};
+        to, std::string(name.empty() ? std::string_view{target.name} : name),
+        component};
+    links.valueIndex = destIndex;
     if (source.kind == ExportKind::Action) // calls go to the target with no
                                            // check on the way of other calls
       links.own = std::exchange(
@@ -1601,12 +1793,15 @@ private:
           followed != links_.end()) {
         followed->second.link.target = InvalidExportId;
         restore(follower, followed->second);
-        if (exports_[follower].owner !=
-            exports_[id].owner) // not when the node goes with its own links
+        if (exports_[follower].owner != exports_[id].owner) {
+          // not when the node goes with its own links
+          if (std::ranges::find(brokenLinks_, follower) == brokenLinks_.end())
+            brokenLinks_.push_back(follower);
           Logger::warning(
               "Exports",
               "'{}' follows '{}', which is gone: it keeps its last value",
               exports_[follower].name, followed->second.link.name);
+        }
       }
     links_.erase(it);
     exports_[id].linked = false;
@@ -1776,16 +1971,23 @@ public:
     return *this;
   }
 
-  /// Follow another param of the same node by default (`scene = &bg`) until a
-  /// value of its own is written.
+  /// Follow another param of the same node by default (`scene = &bg` or
+  /// `x = &pos.x`) until a value of its own is written.
   ParamBuild &follows(std::string_view name) {
     const Export *self = exports_->get(id_);
-    const ExportId target = exports_->find(self->owner, name);
+    int8_t component = -1;
+    ExportId target = exports_->find(self->owner, name);
+    if (target == InvalidExportId) {
+      std::string_view base = name;
+      component = detail::parseComponentSuffix(base);
+      if (component >= 0)
+        target = exports_->find(self->owner, base);
+    }
     if (target == InvalidExportId)
       throw Exception<ParamBuild>(
           "'{}' follows '{}', which the node does not export", self->name,
           name);
-    if (auto result = exports_->follow(id_, target); !result)
+    if (auto result = exports_->follow(id_, target, name, component); !result)
       throw Exception<ParamBuild>("'{}' cannot follow '{}': {}", self->name,
                                   name, result.rejection().message);
     return *this;

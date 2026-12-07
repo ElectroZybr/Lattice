@@ -63,6 +63,10 @@ struct LT_API ServiceAPI {
 
   void retire() { requestStop(); }
 
+  bool retiring() const noexcept {
+    return stopRequested_.load(std::memory_order_relaxed);
+  }
+
   bool readyToDestroy() const { return !running(); }
 
   virtual ~ServiceAPI() { stop(); }

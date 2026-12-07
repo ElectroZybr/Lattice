@@ -174,7 +174,9 @@ public:
       return Lattice::reject(Lattice::ParamError::Link,
                              std::format("no export #{}", id));
     std::vector<std::string> candidates;
-    const Lattice::ExportId target = findLinked(entry->owner, name, candidates);
+    int8_t component = -1;
+    const Lattice::ExportId target =
+        findLinked(entry->owner, name, candidates, component);
     if (!candidates.empty())
       return Lattice::reject(
           Lattice::ParamError::Link,
@@ -185,7 +187,7 @@ public:
       return Lattice::reject(
           Lattice::ParamError::Link,
           std::format("no export '{}' seen from '{}'", name, entry->name));
-    return nodeSystem_->exports.link(id, target, name);
+    return nodeSystem_->exports.link(id, target, name, component);
   }
 
   /// The link of an export (target and name; a broken one has no target), or
@@ -455,6 +457,31 @@ public:
                       : Lattice::InvalidExportId;
   }
 
+  /// Like `findLinked`, additionally recognizing `.x/.y/.z/.w` vector component
+  /// suffixes when the full name is not an export of its own.
+  Lattice::ExportId findLinked(Lattice::NodeId owner, std::string_view name,
+                               std::vector<std::string> &candidates,
+                               int8_t &component) const {
+    component = -1;
+    const Lattice::ExportId direct = findLinked(owner, name, candidates);
+    if (direct != Lattice::InvalidExportId || !candidates.empty())
+      return direct;
+    std::string_view base = name;
+    const int8_t comp = Lattice::detail::parseComponentSuffix(base);
+    if (comp < 0)
+      return Lattice::InvalidExportId;
+    const Lattice::ExportId target = findLinked(owner, base, candidates);
+    if (!candidates.empty()) {
+      const std::string_view suffix = name.substr(name.size() - 2);
+      for (std::string &candidate : candidates)
+        candidate += suffix;
+      return Lattice::InvalidExportId;
+    }
+    if (target != Lattice::InvalidExportId)
+      component = comp;
+    return target;
+  }
+
 private:
   Lattice::ParamResult
   changeRange(Lattice::ExportId id,
@@ -469,7 +496,9 @@ private:
                              std::format("no export #{}", id));
     const std::string_view name{value->require<std::string>()};
     std::vector<std::string> candidates;
-    const auto to = findLinked(entry->owner, name.substr(1), candidates);
+    int8_t component = -1;
+    const auto to =
+        findLinked(entry->owner, name.substr(1), candidates, component);
     if (!candidates.empty())
       return Lattice::reject(
           Lattice::ParamError::Link,
@@ -478,7 +507,8 @@ private:
     if (to == Lattice::InvalidExportId)
       return Lattice::reject(Lattice::ParamError::Link,
                              std::format("no export '{}'", name));
-    return nodeSystem_->exports.linkRange(id, to, name.substr(1), range);
+    return nodeSystem_->exports.linkRange(id, to, name.substr(1), range,
+                                          component);
   }
 
   /// A node in a path as the tree shows it (`NodeOps::stringPath`): its name,
