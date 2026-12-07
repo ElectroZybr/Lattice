@@ -54,7 +54,7 @@ Lattice        дерево, владение, blueprints, Context, lifecycle, �
 | Конвейеры | `kernel/PipelineAPI.hpp`, `kernel/PipelineExports.hpp` |
 | Сервисы | `kernel/ServiceAPI.*` |
 | Загрузка пакетов | `kernel/PackageManager.*`, `kernel/Package.hpp` |
-| Запуск runtime и `lattice.toml` | `kernel/Runtime.hpp`, `kernel/StartupConfig.hpp` |
+| Запуск runtime, bootstrap и CLI `--set` | `kernel/Runtime.hpp` |
 
 ## Библиотеки
 

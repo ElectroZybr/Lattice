@@ -344,14 +344,15 @@ worker.readyToDestroy(&Worker::stopped);
 
 ```cpp
 auto loop = root.emplace<SimulationLoop>("loop", simulation);
-loop.service(&SimulationLoop::run, &SimulationLoop::requestStop);
+loop.service(&SimulationLoop::run, &SimulationLoop::requestStop); // Worker по умолчанию
+loop.service(&UiLoop::run, &UiLoop::requestStop, ServiceLaunch::Host); // главный поток
 ```
 
 `run` принимает `T&` или `(T&, const std::function<void()>& idle)`; `stop` — `T&`.
 Сервисная роль хранится в lifecycle самого объекта, без дополнительного узла.
-Runtime ищет отмеченные объекты в поддереве стартовой ветки: ноль — нет сервиса, один — запуск, несколько — ошибка.
-Режим worker/host задаётся `lattice.toml`. `idle` в host-режиме вызывает `maintain`,
-в worker-режиме ничего не делает. Retirement вызывает `stop` и ждёт выхода из `run`.
+Режим worker/host задаётся при объявлении сервисом (`ServiceLaunch::Worker` или `ServiceLaunch::Host`):
+`idle` в host-режиме вызывает `maintain`, в worker-режиме ничего не делает.
+В дереве допускается не более одного `Host`-сервиса (несколько — ошибка запуска). Retirement вызывает `stop` и ждёт выхода из `run`.
 
 ## Статус узла
 
@@ -536,6 +537,10 @@ view.link(reload, "/Graphics/main/rebuild");            // действие: в�
 `Exports::set(id, value)` и `ExportsView::set(resolved, value)` записывают параметр,
 возвращают `ParamResult` и после принятой записи уведомляют `observeParameters(callback)`
 событием `ParamChange::Set`.
+`Exports::overrideValue(id, value)` применяет временное переопределение запуска (например `--set`),
+разрывает исходящую ссылку, продвигает значение последователям (`Follow`) и уведомляет
+наблюдателей событием `ParamChange::Override` без `Set` и `ParamMutation` (такие правки
+не сохраняются в слой пользователя).
 `Exports::reset(id)` / `ExportsView::reset(resolved)` уведомляют об удалении
 переопределения (`Reset`), не меняя поле. При снятии параметра приходит `Remove`.
 Подписка снимается через `unobserveParameters(token)` до уничтожения наблюдателя.

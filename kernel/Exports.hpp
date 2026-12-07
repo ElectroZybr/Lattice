@@ -148,7 +148,8 @@ struct Export {
 };
 
 /// Set — a write, Link — a link was put (the value is the target's now), Follow
-/// — the value came by a link, Lock — locked state toggled.
+/// — the value came by a link, Lock — locked state toggled, Override —
+/// ephemeral startup override (no Set/Link, not persisted).
 enum class ParamChange : uint8_t {
   Set,
   Reset,
@@ -156,7 +157,8 @@ enum class ParamChange : uint8_t {
   Link,
   Follow,
   Range,
-  Lock
+  Lock,
+  Override
 };
 
 /// Where an export points: `scene = &bg`. A broken link (its target is gone)
@@ -1161,6 +1163,23 @@ public:
     return set(id, Value{std::move(value)});
   }
 
+  /// Apply an ephemeral value override (e.g. CLI --set): validates, detaches
+  /// any existing link, pushes to followers, and notifies ParamChange::Override
+  /// without emitting Set or ParamMutation.
+  [[gnu::cold]] ParamResult overrideValue(ExportId id, const Value &value) {
+    const Param &param = writable(id);
+    ParamResult result = param.set(param.object, value);
+    if (!result)
+      return result;
+    if (exports_[id].linked)
+      detach(id);
+    answered(id);
+    notify(id, ParamChange::Override);
+    if (exports_[id].linked)
+      push(id, value);
+    return result;
+  }
+
   void invoke(ExportId id, ActionContext &context,
               std::span<const Value> arguments = {}) {
     if (id >= exports_.size() || exports_[id].kind != ExportKind::Action ||
@@ -1186,10 +1205,10 @@ public:
     return connect(from, to, name, true, &range);
   }
 
-  /// A link the declaration brings (composition): no observer hears it, it is
-  /// not an edit.
-  ParamResult follow(ExportId from, ExportId to) {
-    return connect(from, to, {}, false);
+  /// A link the declaration brings (composition or ephemeral startup override):
+  /// no observer hears it, it is not an edit.
+  ParamResult follow(ExportId from, ExportId to, std::string_view name = {}) {
+    return connect(from, to, name, false);
   }
 
   /// End the link of `id`, keeping the value it has: Set to observers, the

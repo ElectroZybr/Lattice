@@ -4,6 +4,9 @@
 
 ## Не выпущено
 
+- **сломано** Удалены `StartupConfig.hpp` и `lattice.toml`: `Runtime` перешёл на 3-фазный bootstrap-запуск (`bootstrap(packageId)` / `--boot`, `--boot-arg`, `--set <path>=<value>`), выбор единственного `Host`-сервиса идёт из `ServiceLaunch::Host` в `ObjectBuild::service(..., launch)`, при `>1` host-сервисе запуск завершается с ошибкой.
+- **добавлено** `ParamChange::Override`, `Exports::overrideValue` и `Exports::follow(from, to, name)` для временных переопределений запуска без записи в слой пользователя и историю мутаций; `PackageManager::loadStartup` и `PackageManager::configureCandidate` для выборочной загрузки пакетов на старте.
+- **исправлено** `PackageHost` публикует `Packages/Package:<id>/enabled` обычным параметром вместо `accessor`, чтобы переопределения активности пакетов сохранялись в конфигурации.
 - **добавлено** Интернированные единицы измерения экспортов: `ParamBuild::unit(std::string_view | uint16_t)`, `Exports::internUnit`/`unitSymbol`/`unitCount`/`unit`/`setUnit`, `ExportsView::unit`/`unitSymbol`, `ParamRules::unit`.
 - **добавлено** Мягкий замок экспортов: `Export::locked`, `ParamBuild::locked()`, `Exports::lock`/`setLocked`/`locked`, `ExportsView::locked`/`setLocked`, `ParamRules::locked`, `ParamChange::Lock`.
 - **добавлено** `Lattice::BinaryColumnType` и виртуальный `Table::readBinaryWindow(first, count, out, stamp)` для неблокирующего бинарного чтения окна таблицы со штампом изменений.

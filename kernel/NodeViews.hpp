@@ -411,32 +411,6 @@ public:
     return nodeSystem_->choices.param(resolution.source, entry.role);
   }
 
-private:
-  Lattice::ParamResult
-  changeRange(Lattice::ExportId id,
-              const std::optional<Lattice::ParamRange> &range,
-              const std::optional<Lattice::Value> &value) const {
-    if (!value || !value->is<std::string>() ||
-        !value->require<std::string>().starts_with('&'))
-      return nodeSystem_->exports.changeRange(id, range, value);
-    const auto *entry = nodeSystem_->exports.get(id);
-    if (!entry || entry->owner == Lattice::InvalidNodeId)
-      return Lattice::reject(Lattice::ParamError::Link,
-                             std::format("no export #{}", id));
-    const std::string_view name{value->require<std::string>()};
-    std::vector<std::string> candidates;
-    const auto to = findLinked(entry->owner, name.substr(1), candidates);
-    if (!candidates.empty())
-      return Lattice::reject(
-          Lattice::ParamError::Link,
-          std::format("'{}' is ambiguous: choose a path", name), 0, 0,
-          std::move(candidates));
-    if (to == Lattice::InvalidExportId)
-      return Lattice::reject(Lattice::ParamError::Link,
-                             std::format("no export '{}'", name));
-    return nodeSystem_->exports.linkRange(id, to, name.substr(1), range);
-  }
-
   /// The export a link names; an ambiguous name leaves the paths of its
   /// candidates.
   Lattice::ExportId findLinked(Lattice::NodeId owner, std::string_view name,
@@ -479,6 +453,32 @@ private:
         candidates.push_back(path(candidate) + "/" + std::string(name));
     return resolution ? nodeSystem_->exports.find(resolution.target, name)
                       : Lattice::InvalidExportId;
+  }
+
+private:
+  Lattice::ParamResult
+  changeRange(Lattice::ExportId id,
+              const std::optional<Lattice::ParamRange> &range,
+              const std::optional<Lattice::Value> &value) const {
+    if (!value || !value->is<std::string>() ||
+        !value->require<std::string>().starts_with('&'))
+      return nodeSystem_->exports.changeRange(id, range, value);
+    const auto *entry = nodeSystem_->exports.get(id);
+    if (!entry || entry->owner == Lattice::InvalidNodeId)
+      return Lattice::reject(Lattice::ParamError::Link,
+                             std::format("no export #{}", id));
+    const std::string_view name{value->require<std::string>()};
+    std::vector<std::string> candidates;
+    const auto to = findLinked(entry->owner, name.substr(1), candidates);
+    if (!candidates.empty())
+      return Lattice::reject(
+          Lattice::ParamError::Link,
+          std::format("'{}' is ambiguous: choose a path", name), 0, 0,
+          std::move(candidates));
+    if (to == Lattice::InvalidExportId)
+      return Lattice::reject(Lattice::ParamError::Link,
+                             std::format("no export '{}'", name));
+    return nodeSystem_->exports.linkRange(id, to, name.substr(1), range);
   }
 
   /// A node in a path as the tree shows it (`NodeOps::stringPath`): its name,
@@ -1504,7 +1504,7 @@ template <class T> void ObjectBuild<T>::status(const Status &status) {
 
 template <class T>
 template <class Run, class Stop>
-void ObjectBuild<T>::service(Run run, Stop stop) {
+void ObjectBuild<T>::service(Run run, Stop stop, ::ServiceLaunch launch) {
   static_assert(
       std::is_invocable_v<Run &, T &> ||
           std::is_invocable_v<Run &, T &, const ServiceRunner::Idle &>,
@@ -1531,8 +1531,8 @@ void ObjectBuild<T>::service(Run run, Stop stop) {
     throw Exception<ServiceRunner>("Object #{} already declares a service",
                                    object.id());
   runtime->ops.bindService(
-      object.id(), std::make_unique<ServiceRunner>(std::move(runService),
-                                                   std::move(stopService)));
+      object.id(), std::make_unique<ServiceRunner>(
+                       std::move(runService), std::move(stopService), launch));
 }
 
 } // namespace Lattice

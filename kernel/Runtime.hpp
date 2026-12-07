@@ -2,445 +2,585 @@
 
 #include <algorithm>
 #include <atomic>
-#include <filesystem>
+#include <charconv>
+#include <cmath>
 #include <csignal>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-#include <Lattice/kernel/ServiceAPI.hpp>
+#include <glm/vec2.hpp>
+#include <glm/vec3.hpp>
+#include <glm/vec4.hpp>
+
+#include "lattice-logger/LogMode.hpp"
+#include "lattice-logger/LogScope.hpp"
+#include "lattice-logger/Logger.hpp"
 #include <Lattice/kernel/Consts.hpp>
+#include <Lattice/kernel/Context.hpp>
+#include <Lattice/kernel/DLLoader.hpp>
+#include <Lattice/kernel/Node.hpp>
+#include <Lattice/kernel/NodeViews.hpp>
 #include <Lattice/kernel/PackageHost.hpp>
 #include <Lattice/kernel/PackageManager.hpp>
-#include <Lattice/kernel/StartupConfig.hpp>
 #include <Lattice/kernel/Requirements.hpp>
-#include <Lattice/kernel/Node.hpp>
-#include <lattice-tools/Exception.hpp>
-#include <Lattice/kernel/DLLoader.hpp>
-#include <Lattice/kernel/Context.hpp>
-#include <Lattice/kernel/NodeViews.hpp>
+#include <Lattice/kernel/ServiceAPI.hpp>
 #include <lattice-sysinfo/Output.hpp>
-#include "lattice-logger/LogScope.hpp"
-#include "lattice-logger/LogMode.hpp"
-#include "lattice-logger/Logger.hpp"
-
+#include <lattice-tools/Exception.hpp>
 
 namespace Lattice {
 
 class Runtime {
-    struct StartupBranch {
-        NodeId node = InvalidNodeId;
-        std::string type;
-        std::string name;
-        bool host = false;
-    };
+  struct OverrideArg {
+    std::string path;
+    std::string rawValue;
+  };
 
-    static constexpr std::string_view tag = "Runtime";
-    Context run_ctx;
-    NodeId root = InvalidNodeId;
-    NodeId host = InvalidNodeId;
-    DLLoader dlLoader;
-    PackageManager packageManager;
-    std::unique_ptr<PackageHost> packageHost;
-    std::vector<StartupEntry> startupEntries_;
-    std::atomic<bool> running{true};
-    inline static volatile std::sig_atomic_t interrupted = 0;
-    
+  static constexpr std::string_view tag = "Runtime";
+  Context run_ctx;
+  NodeId root = InvalidNodeId;
+  NodeId host = InvalidNodeId;
+  DLLoader dlLoader;
+  PackageManager packageManager;
+  std::unique_ptr<PackageHost> packageHost;
+  std::string bootstrapPackage_;
+  std::optional<std::string> bootstrapArg_;
+  std::atomic<bool> running{true};
+  inline static volatile std::sig_atomic_t interrupted = 0;
+
 public:
-    Runtime() : packageManager(run_ctx.nodes, dlLoader) {
-        root = run_ctx.nodes.factory.folder(InvalidNodeId, "Root");
-        packageHost = std::make_unique<PackageHost>(run_ctx.nodes, packageManager, root, &host);
-        packageHost->onEnabled([this](std::span<const std::string> loaded) {
-            buildEnabledStartup(loaded);
-        });
+  Runtime() : packageManager(run_ctx.nodes, dlLoader) {
+    root = run_ctx.nodes.factory.folder(InvalidNodeId, "Root");
+    packageHost = std::make_unique<PackageHost>(run_ctx.nodes, packageManager,
+                                                root, &host);
+    packageHost->onEnabled(
+        [this](std::span<const std::string>) { startWorkers(); });
 
-        ::NodeBuild node{root, run_ctx.nodes};
-        node.globalAction("dumpBlueprints", [this] { run_ctx.blueprints.dumpTree(); });
-        const ExportId quit = node.globalAction("quit", [this] { requestExit(); });
-        node.globalAlias("exit", quit);
-        node.globalAction<std::string, std::optional<std::string>>("add",
-            [this](ActionContext& context, std::string blueprint, std::optional<std::string> name) {
-                addChild(context.node(), blueprint, name.value_or(std::string{}));
-            }, {"type", "name"});
-        node.globalAction<std::string, std::optional<std::string>>("del",
-            [this](ActionContext& context, std::string blueprint, std::optional<std::string> name) {
-                delChild(context.node(), blueprint, name);
-            }, {"type", "name"});
-    }
+    ::NodeBuild node{root, run_ctx.nodes};
+    node.globalAction("dumpBlueprints",
+                      [this] { run_ctx.blueprints.dumpTree(); });
+    const ExportId quit = node.globalAction("quit", [this] { requestExit(); });
+    node.globalAlias("exit", quit);
+    node.globalAction<std::string, std::optional<std::string>>(
+        "add",
+        [this](ActionContext &context, std::string blueprint,
+               std::optional<std::string> name) {
+          addChild(context.node(), blueprint, name.value_or(std::string{}));
+        },
+        {"type", "name"});
+    node.globalAction<std::string, std::optional<std::string>>(
+        "del",
+        [this](ActionContext &context, std::string blueprint,
+               std::optional<std::string> name) {
+          delChild(context.node(), blueprint, name);
+        },
+        {"type", "name"});
+  }
 
-    int run(int argc, char** argv) {
-        interrupted = 0;
-        const auto handler = +[](int) { interrupted = 1; };
-        const auto previousInt = std::signal(SIGINT, handler);
-        const auto previousTerm = std::signal(SIGTERM, handler);
-        struct RestoreSignals {
-            decltype(previousInt) interruptHandler;
-            decltype(previousTerm) terminateHandler;
-            ~RestoreSignals() {
-                std::signal(SIGINT, interruptHandler);
-                std::signal(SIGTERM, terminateHandler);
-            }
-        } restoreSignals{previousInt, previousTerm};
-        try {
-            Logger::setDefaultMode(LogMode::Clean | LogMode::OnlyWarn);
-            SystemInfo::Output::print();
-            std::filesystem::path configPath = "lattice.toml";
-            bool benchMode = false;
+  Runtime &bootstrap(std::string packageId) {
+    bootstrapPackage_ = std::move(packageId);
+    return *this;
+  }
 
-            for (int i = 1; i < argc; ++i) {
-                const std::string_view arg = argv[i];
-                if (arg == "--verbose" || arg == "-v") {
-                    Logger::setDefaultMode(LogMode::Verbose | LogMode::Gap);
-                } else if (arg == "--config" || arg == "-c") {
-                    if (++i >= argc)
-                        throw Exception<Runtime>("missing path for {}", arg);
-                    configPath = argv[i];
-                }
-            }
+  Runtime &bootstrapArg(std::string arg) {
+    bootstrapArg_ = std::move(arg);
+    return *this;
+  }
 
-            StartupConfig config(configPath);
+  int run(int argc, char **argv) {
+    interrupted = 0;
+    const auto handler = +[](int) { interrupted = 1; };
+    const auto previousInt = std::signal(SIGINT, handler);
+    const auto previousTerm = std::signal(SIGTERM, handler);
+    struct RestoreSignals {
+      decltype(previousInt) interruptHandler;
+      decltype(previousTerm) terminateHandler;
+      ~RestoreSignals() {
+        std::signal(SIGINT, interruptHandler);
+        std::signal(SIGTERM, terminateHandler);
+      }
+    } restoreSignals{previousInt, previousTerm};
+    try {
+      Logger::setDefaultMode(LogMode::Clean | LogMode::OnlyWarn);
+      SystemInfo::Output::print();
+      std::string bootPkg = bootstrapPackage_;
+      std::optional<std::string> bootArg = bootstrapArg_;
+      std::vector<OverrideArg> overrides;
 
-            { // инициализация ядра
-                LogScope scope(tag, "<b>System loading</>");
-                // обнаружение и загрузка пакетов
-                packageManager.discover("packages");
-                packageHost->sync();
-                packageManager.checkCandidates();
-                packageManager.loadCandidates();
-                packageHost->sync();
-                scope.finish("<ok>Loaded</>");
-            }
-            
-            const std::vector<StartupBranch> startupBranches = build(config);
+      const auto parseOverride = [&](std::string_view expr) {
+        const size_t eq = expr.find('=');
+        if (eq == std::string_view::npos || eq == 0)
+          throw Exception<Runtime>("Expected <path>=<value>, got '{}'", expr);
+        overrides.push_back({std::string(expr.substr(0, eq)),
+                             std::string(expr.substr(eq + 1))});
+      };
 
-            { // стартовые данные после сборки всех веток
-                LogScope scope(tag, "<b>System boot</>");
-                loadStartup(startupBranches);
-                packageManager.finishUnloads();
-                run_ctx.nodes.ops.maintain();
-                packageHost->sync();
-                scope.finish("<ok>Boot finished</>");
-            }
-
-            { // запуск сервисов
-                LogScope scope(tag, "<b>System start</>");
-                for (const auto& branch : startupBranches)
-                    startService(branch);
-                scope.finish("<ok>Start finished</>");
-            }
-
-            if (host != InvalidNodeId) {
-                auto* service = branchService(host);
-                if (!service) throw Exception<Runtime>("Host branch declares no service");
-                service->enter(run_ctx.nodes.ops, [] { return interrupted != 0; });
-                run_ctx.nodes.ops.maintain();
-            } else {
-                while (running && !interrupted) {
-                    run_ctx.nodes.ops.maintain();
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                }
-            }
-            stopAll();
-            return 0;
-        } catch (const std::exception& error) {
-            reportException(error);
-        } catch (...) {
-            reportUnknownException();
+      for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--verbose" || arg == "-v") {
+          Logger::setDefaultMode(LogMode::Verbose | LogMode::Gap);
+        } else if (arg == "--boot") {
+          if (++i >= argc)
+            throw Exception<Runtime>("missing package id for {}", arg);
+          bootPkg = argv[i];
+        } else if (arg.starts_with("--boot=")) {
+          bootPkg = std::string(arg.substr(7));
+        } else if (arg == "--boot-arg") {
+          if (++i >= argc)
+            throw Exception<Runtime>("missing value for {}", arg);
+          bootArg = argv[i];
+        } else if (arg.starts_with("--boot-arg=")) {
+          bootArg = std::string(arg.substr(11));
+        } else if (arg == "--set" || arg == "-s") {
+          if (++i >= argc)
+            throw Exception<Runtime>("missing <path>=<value> for {}", arg);
+          parseOverride(argv[i]);
+        } else if (arg.starts_with("--set=")) {
+          parseOverride(arg.substr(6));
         }
-        stopAll();
-        return 1;
-    }
+      }
 
-    void stop(std::string_view instanceName) {
-        NodeId id = InvalidNodeId;
-        for (auto candidate : run_ctx.nodes.ops.services(root)) {
-            if (run_ctx.nodes.registry.require(candidate).name != instanceName) continue;
-            if (id != InvalidNodeId)
-                throw Exception<Runtime>("Ambiguous service '{}': '{}' and '{}'", instanceName,
-                    run_ctx.nodes.ops.stringPath(id), run_ctx.nodes.ops.stringPath(candidate));
-            id = candidate;
+      if (bootPkg.empty())
+        throw Exception<Runtime>(
+            "No bootstrap package configured (pass --boot <package>)");
+
+      { // обнаружение и загрузка bootstrap-пакета
+        LogScope scope(tag, "<b>System loading</>");
+        packageManager.discover("packages");
+        packageManager.loadStartup(bootPkg);
+        packageHost->sync();
+        scope.finish("<ok>Loaded</>");
+      }
+
+      NodeId bootNode = InvalidNodeId;
+      { // сборка bootstrap-ветки
+        LogScope scope(tag, "<b>System build</>");
+        const BlueprintId bp = run_ctx.blueprints.resolve(bootPkg);
+        if (bp == InvalidBlueprintId)
+          throw Exception<Runtime>(
+              "Bootstrap package '{}' provides no composition blueprint",
+              bootPkg);
+        bootNode = run_ctx.nodes.builder.add(root, bp);
+        scope.finish("<ok>Build finished</>");
+      }
+
+      { // загрузка мира bootstrap-пакетом
+        LogScope scope(tag, "<b>System boot</>");
+        invokeBootstrap(bootNode, bootPkg, bootArg);
+        packageManager.finishUnloads();
+        run_ctx.nodes.ops.maintain();
+        packageHost->sync();
+        scope.finish("<ok>Boot finished</>");
+      }
+
+      applyOverrides(overrides);
+
+      NodeId hostServiceNode = InvalidNodeId;
+      { // запуск сервисов
+        LogScope scope(tag, "<b>System start</>");
+        std::vector<NodeId> hostServices;
+        for (NodeId id : run_ctx.nodes.ops.services(root)) {
+          auto *service = resolveService(id);
+          if (!service)
+            continue;
+          if (service->launch() == ServiceLaunch::Host) {
+            hostServices.push_back(id);
+          } else if (!service->running()) {
+            service->start();
+            Logger::info(tag, "Started service '{}'",
+                         run_ctx.nodes.ops.stringPath(id));
+          }
         }
-        auto* service = id == InvalidNodeId ? nullptr : resolveService(id);
+        if (hostServices.size() > 1) {
+          std::string list;
+          for (NodeId id : hostServices)
+            list += "\n- " + run_ctx.nodes.ops.stringPath(id);
+          throw Exception<Runtime>("Multiple host services active; keep one:{}",
+                                   list);
+        }
+        if (!hostServices.empty()) {
+          hostServiceNode = hostServices.front();
+          host = hostServiceNode;
+          Logger::info(tag, "Host service '{}'",
+                       run_ctx.nodes.ops.stringPath(hostServiceNode));
+        }
+        scope.finish("<ok>Start finished</>");
+      }
 
+      if (hostServiceNode != InvalidNodeId) {
+        auto *service = resolveService(hostServiceNode);
         if (!service)
-            return;
-
-        service->stop();
-
-        if (id == host)
-            host = InvalidNodeId;
-
-        run_ctx.nodes.ops.destroyBranch(id);
+          throw Exception<Runtime>("Host service is no longer active");
+        service->enter(run_ctx.nodes.ops, [] { return interrupted != 0; });
+        run_ctx.nodes.ops.maintain();
+      } else {
+        while (running && !interrupted) {
+          run_ctx.nodes.ops.maintain();
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+      }
+      stopAll();
+      return 0;
+    } catch (const std::exception &error) {
+      reportException(error);
+    } catch (...) {
+      reportUnknownException();
     }
+    stopAll();
+    return 1;
+  }
 
-    ~Runtime() {
-        stopAll();
-        run_ctx.nodes.ops.destroyBranch(root);
+  void stop(std::string_view instanceName) {
+    NodeId id = InvalidNodeId;
+    for (auto candidate : run_ctx.nodes.ops.services(root)) {
+      if (run_ctx.nodes.registry.require(candidate).name != instanceName)
+        continue;
+      if (id != InvalidNodeId)
+        throw Exception<Runtime>("Ambiguous service '{}': '{}' and '{}'",
+                                 instanceName, run_ctx.nodes.ops.stringPath(id),
+                                 run_ctx.nodes.ops.stringPath(candidate));
+      id = candidate;
     }
+    auto *service = id == InvalidNodeId ? nullptr : resolveService(id);
 
-    void reportException(const std::exception& error) const {
-        auto* fatal = dynamic_cast<const ExceptionBase*>(&error);
-        Logger::message("\n<err>~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~</>");
-        if (fatal)
-            Logger::exception(fatal->tag(), "{}", error.what());
-        else
-            Logger::exception(tag, "Unhandled exception: {}", error.what());
-        Logger::message("<err>Critical error. Application terminated.</>");
-        Logger::message("Crash log: {}", LogSystem::getPath().string());
-        Logger::message("<err>~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~</>\n");
-    }
+    if (!service)
+      return;
 
-    void reportUnknownException() const {
-        Logger::exception(tag, "Unhandled non-standard exception");
-    }
+    service->stop();
+
+    if (id == host)
+      host = InvalidNodeId;
+
+    run_ctx.nodes.ops.destroyBranch(id);
+  }
+
+  ~Runtime() {
+    stopAll();
+    run_ctx.nodes.ops.destroyBranch(root);
+  }
+
+  void reportException(const std::exception &error) const {
+    auto *fatal = dynamic_cast<const ExceptionBase *>(&error);
+    Logger::message(
+        "\n<err>~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~</>");
+    if (fatal)
+      Logger::exception(fatal->tag(), "{}", error.what());
+    else
+      Logger::exception(tag, "Unhandled exception: {}", error.what());
+    Logger::message("<err>Critical error. Application terminated.</>");
+    Logger::message("Crash log: {}", LogSystem::getPath().string());
+    Logger::message(
+        "<err>~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~</>\n");
+  }
+
+  void reportUnknownException() const {
+    Logger::exception(tag, "Unhandled non-standard exception");
+  }
 
 private:
-    ServiceAPI* resolveService(NodeId id) {
-        return run_ctx.nodes.ops.service(id);
-    }
+  ServiceAPI *resolveService(NodeId id) {
+    return run_ctx.nodes.ops.service(id);
+  }
 
-    // A startup branch has at most one service: its root object or one declared
-    // with ObjectBuild::service anywhere in the branch. Several are ambiguous.
-    ServiceAPI* branchService(NodeId branch) {
-        const auto services = run_ctx.nodes.ops.services(branch);
-        if (services.empty())
-            return nullptr;
-        if (services.size() > 1) {
-            std::string candidates;
-            for (NodeId id : services)
-                candidates += "\n- " + run_ctx.nodes.ops.stringPath(id);
-            throw Exception<Runtime>(
-                "Startup branch '{}' declares {} services; keep one per branch:{}",
-                run_ctx.nodes.ops.stringPath(branch), services.size(), candidates);
+  // A startup branch has at most one service: its root object or one declared
+  // with ObjectBuild::service anywhere in the branch. Several are ambiguous.
+  ServiceAPI *branchService(NodeId branch) {
+    const auto services = run_ctx.nodes.ops.services(branch);
+    if (services.empty())
+      return nullptr;
+    if (services.size() > 1) {
+      std::string candidates;
+      for (NodeId id : services)
+        candidates += "\n- " + run_ctx.nodes.ops.stringPath(id);
+      throw Exception<Runtime>(
+          "Startup branch '{}' declares {} services; keep one per branch:{}",
+          run_ctx.nodes.ops.stringPath(branch), services.size(), candidates);
+    }
+    return resolveService(services.front());
+  }
+
+  NodeId addChild(NodeId parent, std::string_view blueprint,
+                  std::string_view name) {
+    const BlueprintId id = run_ctx.blueprints.resolve(blueprint);
+    if (id == InvalidBlueprintId)
+      throw Exception<Runtime>("Unknown blueprint '{}'", blueprint);
+
+    const NodeId branch = run_ctx.nodes.builder.add(parent, id, name);
+    if (parent == root) {
+      if (const ExportId load = run_ctx.nodes.exports.find(branch, "load");
+          load != InvalidExportId) {
+        const ResolvedExport action = run_ctx.nodes.exports.resolve(load);
+        if (action.invoke && action.requiredArguments == 0) {
+          ActionContext context{branch};
+          action.invoke(action.object, context, {});
         }
-        return resolveService(services.front());
-    }
-
-    NodeId addChild(NodeId parent, std::string_view blueprint, std::string_view name) {
-        const BlueprintId id = run_ctx.blueprints.resolve(blueprint);
-        if (id == InvalidBlueprintId)
-            throw Exception<Runtime>("Unknown blueprint '{}'", blueprint);
-
-        const NodeId branch = run_ctx.nodes.builder.add(parent, id, name);
-        if (parent == root) {
-            if (const ExportId load = run_ctx.nodes.exports.find(branch, "load"); load != InvalidExportId) {
-                const ResolvedExport action = run_ctx.nodes.exports.resolve(load);
-                if (action.invoke && action.requiredArguments == 0) {
-                    ActionContext context{branch};
-                    action.invoke(action.object, context, {});
-                }
-            }
-            if (auto* service = branchService(branch)) {
-                service->start();
-                Logger::info(tag, "Started service '{}{}'", blueprint,
-                             name.empty() ? std::string{} : ("." + std::string(name)));
-            }
+      }
+      if (auto *service = branchService(branch)) {
+        if (service->launch() == ServiceLaunch::Host) {
+          Logger::warning(
+              tag,
+              "Host service '{}' cannot take the main thread after startup",
+              run_ctx.nodes.ops.stringPath(branch));
+        } else {
+          service->start();
+          Logger::info(tag, "Started service '{}{}'", blueprint,
+                       name.empty() ? std::string{}
+                                    : ("." + std::string(name)));
         }
-        return branch;
+      }
+    }
+    return branch;
+  }
+
+  void delChild(NodeId parent, std::string_view blueprint,
+                const std::optional<std::string> &name) {
+    const BlueprintId type = run_ctx.blueprints.resolve(blueprint);
+    if (type == InvalidBlueprintId)
+      throw Exception<Runtime>("Unknown blueprint '{}'", blueprint);
+
+    NodeId selected = InvalidNodeId;
+    for (NodeId child : run_ctx.nodes.registry.children(parent)) {
+      const auto &node = run_ctx.nodes.registry.require(child);
+      if (node.state == NodeState::Retiring ||
+          !run_ctx.blueprints.isA(node.bp, type) ||
+          (name && node.name != *name))
+        continue;
+
+      if (selected != InvalidNodeId)
+        throw Exception<Runtime>(
+            "Child '{}' is ambiguous under node #{}; specify its name",
+            blueprint, parent);
+
+      selected = child;
     }
 
-    void delChild(
-        NodeId parent,
-        std::string_view blueprint,
-        const std::optional<std::string>& name
-    ) {
-        const BlueprintId type = run_ctx.blueprints.resolve(blueprint);
-        if (type == InvalidBlueprintId)
-            throw Exception<Runtime>("Unknown blueprint '{}'", blueprint);
+    if (selected == InvalidNodeId) {
+      if (name)
+        throw Exception<Runtime>("Child '{}:{}' not found under node #{}",
+                                 blueprint, *name, parent);
 
-        NodeId selected = InvalidNodeId;
-        for (NodeId child : run_ctx.nodes.registry.children(parent)) {
-            const auto& node = run_ctx.nodes.registry.require(child);
-            if (node.state == NodeState::Retiring ||
-                !run_ctx.blueprints.isA(node.bp, type) ||
-                (name && node.name != *name))
-                continue;
-
-            if (selected != InvalidNodeId)
-                throw Exception<Runtime>(
-                    "Child '{}' is ambiguous under node #{}; specify its name",
-                    blueprint,
-                    parent
-                );
-
-            selected = child;
-        }
-
-        if (selected == InvalidNodeId) {
-            if (name)
-                throw Exception<Runtime>(
-                    "Child '{}:{}' not found under node #{}",
-                    blueprint,
-                    *name,
-                    parent
-                );
-
-            throw Exception<Runtime>(
-                "Child '{}' not found under node #{}",
-                blueprint,
-                parent
-            );
-        }
-
-        if (host != InvalidNodeId && run_ctx.nodes.registry.get(host)) {
-            const auto closure = run_ctx.nodes.ops.collectRemovalClosure(selected);
-            if (std::ranges::find(closure, host) != closure.end())
-                throw Exception<Runtime>(
-                    "Cannot remove '{}': it owns or serves the active host service",
-                    run_ctx.nodes.ops.stringPath(selected)
-                );
-        }
-
-        run_ctx.nodes.builder.del(parent, selected);
+      throw Exception<Runtime>("Child '{}' not found under node #{}", blueprint,
+                               parent);
     }
 
-    std::vector<StartupBranch> build(const StartupConfig& config) {
-        LogScope scope(tag, "<b>System build</>");
-        startupEntries_ = config.entries();
-
-        std::vector<StartupBranch> branches;
-        auto batch = run_ctx.nodes.builder.begin();
-        NodeId startupHost = InvalidNodeId;
-
-        for (const auto& entry : config.entries()) {
-            if (!entry.enabled)
-                continue;
-
-            const BlueprintId blueprint = run_ctx.blueprints.resolve(entry.type);
-            if (blueprint == InvalidBlueprintId) {
-                if (const auto* candidate = packageManager.findCandidate(entry.type);
-                    candidate && !candidate->enabled) {
-                    Logger::warning(tag, "Startup branch '{}' skipped: package is disabled", entry.type);
-                    continue;
-                }
-                throw Exception<Runtime>("Unknown startup blueprint '{}'", entry.type);
-            }
-
-            const NodeId node = batch.add(root, blueprint, entry.name);
-            branches.push_back({node, entry.type, entry.name, entry.host});
-
-            if (!entry.host)
-                continue;
-
-            if (startupHost != InvalidNodeId)
-                throw Exception<Runtime>("Runtime already has a host service");
-
-            startupHost = node;
-            Logger::info(tag, "Host service '{}'", entry.type);
-        }
-
-        batch.commit();
-        host = startupHost;
-        scope.finish("<ok>Build finished</>");
-        return branches;
+    if (host != InvalidNodeId && run_ctx.nodes.registry.get(host)) {
+      const auto closure = run_ctx.nodes.ops.collectRemovalClosure(selected);
+      if (std::ranges::find(closure, host) != closure.end())
+        throw Exception<Runtime>(
+            "Cannot remove '{}': it owns or serves the active host service",
+            run_ctx.nodes.ops.stringPath(selected));
     }
 
-    void buildEnabledStartup(std::span<const std::string> loaded) {
-        if (startupEntries_.empty() || loaded.empty())
-            return;
+    run_ctx.nodes.builder.del(parent, selected);
+  }
 
-        std::unordered_map<std::string, BlueprintId> loadedByName;
-        for (const auto& id : loaded) {
-            const auto* candidate = packageManager.findCandidate(id);
-            if (!candidate || candidate->compositionBlueprint == InvalidBlueprintId)
-                continue;
-            const BlueprintId bp = candidate->compositionBlueprint;
-            loadedByName.emplace(run_ctx.blueprints.require(bp).name, bp);
-            loadedByName.try_emplace(candidate->manifest.id, bp);
-        }
-        if (loadedByName.empty())
-            return;
-
-        auto hasActiveBranch = [&](BlueprintId bp, std::string_view name) {
-            for (NodeId child : run_ctx.nodes.registry.children(root)) {
-                const auto& node = run_ctx.nodes.registry.require(child);
-                if (node.state != NodeState::Retiring && node.bp == bp && node.name == name)
-                    return true;
-            }
-            return false;
-        };
-
-        std::vector<StartupBranch> branches;
-        auto batch = run_ctx.nodes.builder.begin();
-        for (const auto& entry : startupEntries_) {
-            if (!entry.enabled || entry.host)
-                continue;
-
-            const auto found = loadedByName.find(entry.type);
-            if (found == loadedByName.end())
-                continue;
-
-            const BlueprintId blueprint = found->second;
-            if (hasActiveBranch(blueprint, entry.name))
-                continue;
-
-            const NodeId node = batch.add(root, blueprint, entry.name);
-            branches.push_back({node, entry.type, entry.name, false});
-        }
-        if (branches.empty())
-            return;
-
-        batch.commit();
-        loadStartup(branches);
-        for (const auto& branch : branches)
-            startService(branch);
+  void invokeBootstrap(NodeId bootNode, std::string_view bootPkg,
+                       const std::optional<std::string> &arg) {
+    ExportId actionId = run_ctx.nodes.exports.find(bootNode, "boot");
+    if (actionId == InvalidExportId)
+      actionId = run_ctx.nodes.exports.find(bootNode, "load");
+    if (actionId == InvalidExportId) {
+      if (arg)
+        throw Exception<Runtime>(
+            "Bootstrap '{}' has no 'boot' or 'load' action", bootPkg);
+      return;
     }
-
-    void startService(const StartupBranch& branch) {
-        if (branch.host)
-            return;
-
-        const auto* node = run_ctx.nodes.registry.get(branch.node);
-        if (!node || node->state != NodeState::Active)
-            return;
-
-        auto* service = branchService(branch.node);
-        if (!service)
-            return;
-
-        service->start();
-        Logger::info(tag, "Started service '{}.{}'", branch.type, branch.name);
+    const ResolvedExport action = run_ctx.nodes.exports.resolve(actionId);
+    if (!action.invoke)
+      return;
+    Logger::info(tag, "Booting through '{}'", bootPkg);
+    ActionContext context{bootNode};
+    if (arg) {
+      if (action.argumentTypes.empty() ||
+          !action.argumentTypes[0].is<std::string>())
+        throw Exception<Runtime>(
+            "Bootstrap action of '{}' does not accept a string argument",
+            bootPkg);
+      const Value argValue{*arg};
+      action.invoke(action.object, context, {&argValue, 1});
+      return;
     }
+    if (action.requiredArguments > 0)
+      throw Exception<Runtime>(
+          "Bootstrap action of '{}' requires {} argument(s)", bootPkg,
+          action.requiredArguments);
+    action.invoke(action.object, context, {});
+  }
 
-    void requestExit() {
-        running = false;
+  ExportId resolveParamPath(std::string_view path) {
+    while (path.starts_with('/'))
+      path.remove_prefix(1);
+    if (path.empty() || path.ends_with('/'))
+      throw Exception<Runtime>("Invalid parameter path '{}'", path);
+    const std::string normalized = "/" + std::string(path);
+    std::vector<std::string> candidates;
+    const ExportId id =
+        ExportsView{run_ctx.nodes}.findLinked(root, normalized, candidates);
+    if (!candidates.empty())
+      throw Exception<Runtime>("Ambiguous parameter path '{}'", path);
+    const Export *entry = run_ctx.nodes.exports.get(id);
+    if (!entry || entry->owner == InvalidNodeId ||
+        entry->kind != ExportKind::Param)
+      throw Exception<Runtime>("Unknown parameter '{}'", path);
+    return id;
+  }
 
-        if (host == InvalidNodeId)
-            return;
-
-        if (auto* service = branchService(host))
-            service->stop();
+  template <class Vec>
+  static Vec parseVectorValue(std::string_view raw, std::string_view path) {
+    auto trim = [](std::string_view s) {
+      while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+        s.remove_prefix(1);
+      while (!s.empty() && (s.back() == ' ' || s.back() == '\t'))
+        s.remove_suffix(1);
+      return s;
+    };
+    raw = trim(raw);
+    if (raw.size() >= 2 && raw.front() == '[' && raw.back() == ']') {
+      raw.remove_prefix(1);
+      raw.remove_suffix(1);
     }
-
-    void loadStartup(const std::vector<StartupBranch>& branches) {
-        for (const auto& branch : branches) {
-            const ExportId load = run_ctx.nodes.exports.find(branch.node, "load");
-            if (load == InvalidExportId)
-                continue;
-
-            const ResolvedExport action = run_ctx.nodes.exports.resolve(load);
-            if (!action.invoke || action.requiredArguments != 0)
-                continue;
-
-            Logger::info(tag, "Loading startup data through '{}.{}'", branch.type, branch.name);
-            ActionContext context{branch.node};
-            action.invoke(action.object, context, {});
-        }
+    Vec result{};
+    size_t pos = 0;
+    for (int idx = 0; idx < result.length(); ++idx) {
+      const size_t comma = raw.find(',', pos);
+      if ((idx + 1 < result.length() && comma == std::string_view::npos) ||
+          (idx + 1 == result.length() && comma != std::string_view::npos))
+        throw Exception<Runtime>("Expected {} components for '{}', got '{}'",
+                                 result.length(), path, raw);
+      const std::string_view token =
+          trim(comma == std::string_view::npos ? raw.substr(pos)
+                                               : raw.substr(pos, comma - pos));
+      float component = 0.0f;
+      const auto [end, ec] =
+          std::from_chars(token.data(), token.data() + token.size(), component);
+      if (ec != std::errc{} || end != token.data() + token.size() ||
+          !std::isfinite(component))
+        throw Exception<Runtime>("Invalid vector component '{}' for '{}'",
+                                 token, path);
+      result[idx] = component;
+      pos = comma + 1;
     }
+    return result;
+  }
 
-    void stopAll() {
-        running = false;
-
-        auto services = run_ctx.nodes.ops.services(root);
-
-        for (auto it = services.rbegin(); it != services.rend(); ++it)
-            if (auto* service = resolveService(*it))
-                service->stop();
+  static Value parseOverrideValue(std::string_view raw, const Value &current,
+                                  std::string_view path) {
+    if (current.is<std::string>())
+      return Value{std::string(raw.starts_with("\\&") ? raw.substr(1) : raw)};
+    if (current.is<bool>()) {
+      if (raw == "true" || raw == "1" || raw == "on")
+        return Value{true};
+      if (raw == "false" || raw == "0" || raw == "off")
+        return Value{false};
+      throw Exception<Runtime>("Expected bool for '{}', got '{}'", path, raw);
     }
+    if (current.is<int64_t>()) {
+      int64_t v = 0;
+      const auto [end, ec] =
+          std::from_chars(raw.data(), raw.data() + raw.size(), v);
+      if (ec != std::errc{} || end != raw.data() + raw.size())
+        throw Exception<Runtime>("Expected integer for '{}', got '{}'", path,
+                                 raw);
+      return Value{v};
+    }
+    if (current.is<double>()) {
+      double v = 0.0;
+      const auto [end, ec] =
+          std::from_chars(raw.data(), raw.data() + raw.size(), v);
+      if (ec != std::errc{} || end != raw.data() + raw.size() ||
+          !std::isfinite(v))
+        throw Exception<Runtime>("Expected number for '{}', got '{}'", path,
+                                 raw);
+      return Value{v};
+    }
+    if (current.is<glm::vec2>())
+      return Value{parseVectorValue<glm::vec2>(raw, path)};
+    if (current.is<glm::vec3>())
+      return Value{parseVectorValue<glm::vec3>(raw, path)};
+    if (current.is<glm::vec4>())
+      return Value{parseVectorValue<glm::vec4>(raw, path)};
+    throw Exception<Runtime>("Parameter '{}' type does not support --set",
+                             path);
+  }
+
+  void applyOverrides(const std::vector<OverrideArg> &overrides) {
+    for (const auto &item : overrides) {
+      const ExportId id = resolveParamPath(item.path);
+      if (item.rawValue.starts_with('&')) {
+        const std::string_view targetName =
+            std::string_view(item.rawValue).substr(1);
+        const NodeId owner = run_ctx.nodes.exports.get(id)->owner;
+        std::vector<std::string> candidates;
+        const ExportId target = ExportsView{run_ctx.nodes}.findLinked(
+            owner, targetName, candidates);
+        if (!candidates.empty())
+          throw Exception<Runtime>("Ambiguous link target '{}' for '{}'",
+                                   item.rawValue, item.path);
+        if (target == InvalidExportId)
+          throw Exception<Runtime>("Unknown link target '{}' for '{}'",
+                                   item.rawValue, item.path);
+        if (const auto res =
+                run_ctx.nodes.exports.follow(id, target, targetName);
+            !res)
+          throw Exception<Runtime>("Cannot link '{}' to '{}': {}", item.path,
+                                   item.rawValue, res.rejection().message);
+        continue;
+      }
+      const Value parsed = parseOverrideValue(
+          item.rawValue, run_ctx.nodes.exports.value(id), item.path);
+      if (const auto res = run_ctx.nodes.exports.overrideValue(id, parsed);
+          !res)
+        throw Exception<Runtime>("Cannot override '{}': {}", item.path,
+                                 res.rejection().message);
+    }
+  }
+
+  void startWorkers() {
+    for (NodeId id : run_ctx.nodes.ops.services(root)) {
+      auto *service = resolveService(id);
+      if (!service || service->running())
+        continue;
+      if (service->launch() == ServiceLaunch::Host) {
+        if (id != host)
+          Logger::warning(
+              tag,
+              "Host service '{}' cannot take the main thread after startup",
+              run_ctx.nodes.ops.stringPath(id));
+        continue;
+      }
+      service->start();
+      Logger::info(tag, "Started service '{}'",
+                   run_ctx.nodes.ops.stringPath(id));
+    }
+  }
+
+  void requestExit() {
+    running = false;
+
+    if (host == InvalidNodeId)
+      return;
+
+    if (auto *service = resolveService(host))
+      service->stop();
+    else if (auto *service = branchService(host))
+      service->stop();
+  }
+
+  void stopAll() {
+    running = false;
+
+    auto services = run_ctx.nodes.ops.services(root);
+
+    for (auto it = services.rbegin(); it != services.rend(); ++it)
+      if (auto *service = resolveService(*it))
+        service->stop();
+  }
 };
 
-}
+} // namespace Lattice
