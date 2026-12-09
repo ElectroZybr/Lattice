@@ -13,7 +13,7 @@
 #include <Lattice/kernel/TreeView.hpp>
 
 // Tools
-#include <lattice-logger/Logger.hpp>
+#include <lattice-messages/Messages.hpp>
 #include <lattice-tools/Exception.hpp>
 #include <lattice-tools/TableFormatter.hpp>
 #include <lattice-tools/TextPattern.hpp>

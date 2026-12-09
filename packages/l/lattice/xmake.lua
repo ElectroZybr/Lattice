@@ -13,7 +13,7 @@ package("lattice")
         readonly = true
     })
 
-    add_deps("glm 1.0.1", "lattice-logger", "lattice-sysinfo")
+    add_deps("glm 1.0.1", "lattice-messages")
 
     add_links("Lattice")
     if is_plat("linux") then
@@ -40,7 +40,7 @@ package("lattice")
         os.cp(path.join(source_root, "Composition.hpp"), build_root)
         os.cp(path.join(source_root, "kernel"), build_root)
         local stubs = import("stubs", {rootdir = path.join(package:scriptdir(), "../..")})
-        io.writefile(path.join(build_root, "packaged.lua"), stubs(package, {"lattice-logger", "lattice-sysinfo"}))
+        io.writefile(path.join(build_root, "packaged.lua"), stubs(package, {"lattice-messages"}))
 
         -- Without its own xmake.lua the nested xmake would climb to a parent project and hang there.
         assert(os.isfile(path.join(build_root, "xmake.lua")), "no sources staged in " .. build_root)

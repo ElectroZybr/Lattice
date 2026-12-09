@@ -6,7 +6,8 @@ target("lattice-logger")
     add_files("lattice-logger/**.cpp")
     add_headerfiles("(lattice-logger/**.hpp)")
     add_includedirs(".", {public = true})
-    add_deps("lattice-tools", {public = true})
+    add_deps("lattice-tools", "lattice-messages", {public = true})
+    add_rpathdirs("@loader_path")
     if is_plat("linux") then
         add_syslinks("pthread", {public = true})
     end

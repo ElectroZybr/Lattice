@@ -19,9 +19,6 @@
 #include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
-#include "lattice-logger/LogMode.hpp"
-#include "lattice-logger/LogScope.hpp"
-#include "lattice-logger/Logger.hpp"
 #include <Lattice/kernel/Consts.hpp>
 #include <Lattice/kernel/Context.hpp>
 #include <Lattice/kernel/DLLoader.hpp>
@@ -31,7 +28,7 @@
 #include <Lattice/kernel/PackageManager.hpp>
 #include <Lattice/kernel/Requirements.hpp>
 #include <Lattice/kernel/ServiceAPI.hpp>
-#include <lattice-sysinfo/Output.hpp>
+#include <lattice-messages/Messages.hpp>
 #include <lattice-tools/Exception.hpp>
 
 namespace Lattice {
@@ -107,8 +104,6 @@ public:
       }
     } restoreSignals{previousInt, previousTerm};
     try {
-      Logger::setDefaultMode(LogMode::Clean | LogMode::OnlyWarn);
-      SystemInfo::Output::print();
       std::string bootPkg = bootstrapPackage_;
       std::optional<std::string> bootArg = bootstrapArg_;
       std::vector<OverrideArg> overrides;
@@ -124,7 +119,6 @@ public:
       for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--verbose" || arg == "-v") {
-          Logger::setDefaultMode(LogMode::Verbose | LogMode::Gap);
         } else if (arg == "--boot") {
           if (++i >= argc)
             throw Exception<Runtime>("missing package id for {}", arg);
@@ -151,39 +145,39 @@ public:
             "No bootstrap package configured (pass --boot <package>)");
 
       { // обнаружение и загрузка bootstrap-пакета
-        LogScope scope(tag, "<b>System loading</>");
+        MessageScope scope(tag, "System loading");
         packageManager.discover("packages");
         packageManager.loadStartup(bootPkg);
         packageHost->sync();
-        scope.finish("<ok>Loaded</>");
+        scope.finish("Loaded");
       }
 
       NodeId bootNode = InvalidNodeId;
       { // сборка bootstrap-ветки
-        LogScope scope(tag, "<b>System build</>");
+        MessageScope scope(tag, "System build");
         const BlueprintId bp = run_ctx.blueprints.resolve(bootPkg);
         if (bp == InvalidBlueprintId)
           throw Exception<Runtime>(
               "Bootstrap package '{}' provides no composition blueprint",
               bootPkg);
         bootNode = run_ctx.nodes.builder.add(root, bp);
-        scope.finish("<ok>Build finished</>");
+        scope.finish("Build finished");
       }
 
       { // загрузка мира bootstrap-пакетом
-        LogScope scope(tag, "<b>System boot</>");
+        MessageScope scope(tag, "System boot");
         invokeBootstrap(bootNode, bootPkg, bootArg);
         packageManager.finishUnloads();
         run_ctx.nodes.ops.maintain();
         packageHost->sync();
-        scope.finish("<ok>Boot finished</>");
+        scope.finish("Boot finished");
       }
 
       applyOverrides(overrides);
 
       NodeId hostServiceNode = InvalidNodeId;
       { // запуск сервисов
-        LogScope scope(tag, "<b>System start</>");
+        MessageScope scope(tag, "System start");
         std::vector<NodeId> hostServices;
         for (NodeId id : run_ctx.nodes.ops.services(root)) {
           auto *service = resolveService(id);
@@ -193,8 +187,8 @@ public:
             hostServices.push_back(id);
           } else if (!service->running()) {
             service->start();
-            Logger::info(tag, "Started service '{}'",
-                         run_ctx.nodes.ops.stringPath(id));
+            Message::info(tag, "Started service '{}'",
+                          run_ctx.nodes.ops.stringPath(id));
           }
         }
         if (hostServices.size() > 1) {
@@ -207,10 +201,10 @@ public:
         if (!hostServices.empty()) {
           hostServiceNode = hostServices.front();
           host = hostServiceNode;
-          Logger::info(tag, "Host service '{}'",
-                       run_ctx.nodes.ops.stringPath(hostServiceNode));
+          Message::info(tag, "Host service '{}'",
+                        run_ctx.nodes.ops.stringPath(hostServiceNode));
         }
-        scope.finish("<ok>Start finished</>");
+        scope.finish("Start finished");
       }
 
       if (hostServiceNode != InvalidNodeId) {
@@ -266,21 +260,13 @@ public:
   }
 
   void reportException(const std::exception &error) const {
-    auto *fatal = dynamic_cast<const ExceptionBase *>(&error);
-    Logger::message(
-        "\n<err>~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~</>");
-    if (fatal)
-      Logger::exception(fatal->tag(), "{}", error.what());
-    else
-      Logger::exception(tag, "Unhandled exception: {}", error.what());
-    Logger::message("<err>Critical error. Application terminated.</>");
-    Logger::message("Crash log: {}", LogSystem::getPath().string());
-    Logger::message(
-        "<err>~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~</>\n");
+    Message::exception(tag, error);
+    Message::error(tag, "Critical error. Application terminated.");
   }
 
   void reportUnknownException() const {
-    Logger::exception(tag, "Unhandled non-standard exception");
+    Message::exception(tag, "Unhandled non-standard exception");
+    Message::error(tag, "Critical error. Application terminated.");
   }
 
 private:
@@ -323,15 +309,15 @@ private:
       }
       if (auto *service = branchService(branch)) {
         if (service->launch() == ServiceLaunch::Host) {
-          Logger::warning(
+          Message::warning(
               tag,
               "Host service '{}' cannot take the main thread after startup",
               run_ctx.nodes.ops.stringPath(branch));
         } else {
           service->start();
-          Logger::info(tag, "Started service '{}{}'", blueprint,
-                       name.empty() ? std::string{}
-                                    : ("." + std::string(name)));
+          Message::info(tag, "Started service '{}{}'", blueprint,
+                        name.empty() ? std::string{}
+                                     : ("." + std::string(name)));
         }
       }
     }
@@ -394,7 +380,7 @@ private:
     const ResolvedExport action = run_ctx.nodes.exports.resolve(actionId);
     if (!action.invoke)
       return;
-    Logger::info(tag, "Booting through '{}'", bootPkg);
+    Message::info(tag, "Booting through '{}'", bootPkg);
     ActionContext context{bootNode};
     if (arg) {
       if (action.argumentTypes.empty() ||
@@ -548,15 +534,15 @@ private:
         continue;
       if (service->launch() == ServiceLaunch::Host) {
         if (id != host)
-          Logger::warning(
+          Message::warning(
               tag,
               "Host service '{}' cannot take the main thread after startup",
               run_ctx.nodes.ops.stringPath(id));
         continue;
       }
       service->start();
-      Logger::info(tag, "Started service '{}'",
-                   run_ctx.nodes.ops.stringPath(id));
+      Message::info(tag, "Started service '{}'",
+                    run_ctx.nodes.ops.stringPath(id));
     }
   }
 

@@ -4,6 +4,10 @@
 
 ## Не выпущено
 
+- **добавлено** Библиотека `lattice-messages` (`Lattice::Message`, `Lattice::MessageFilter`, `Lattice::MessageLevelMask`, `Lattice::MessageKindMask`, `Lattice::MessageSubscription`, `Lattice::MessageScope`): потокобезопасная шина структурных сообщений с битовой фильтрацией подписок и пропуском форматирования без подписчиков нужного `(level, kind)`, поддержкой исключений (`ExceptionBase`/`std::exception`) и вложенных операций без зависимости от runtime и терминала.
+- **добавлено** `lattice-logger` подписывается на `lattice-messages` (`LogSystem::attachMessages`/`detachMessages`/`isMessagesAttached`, `LogMessagesAttachment`) и пересылает вызовы `Logger::*` в шину без дублирования.
+- **сломано** Ядро `Lattice` переведено на `lattice-messages` и больше не зависит от `lattice-logger` и `lattice-sysinfo`; подключение терминального логгера, `--verbose` и вывод `SystemInfo::Output::print()` выполняются приложением.
+
 - **сломано** Удалены `StartupConfig.hpp` и `lattice.toml`: `Runtime` перешёл на 3-фазный bootstrap-запуск (`bootstrap(packageId)` / `--boot`, `--boot-arg`, `--set <path>=<value>`), выбор единственного `Host`-сервиса идёт из `ServiceLaunch::Host` в `ObjectBuild::service(..., launch)`, при `>1` host-сервисе запуск завершается с ошибкой.
 - **добавлено** `ParamChange::Override`, `Exports::overrideValue` и `Exports::follow(from, to, name)` для временных переопределений запуска без записи в слой пользователя и историю мутаций; `PackageManager::loadStartup` и `PackageManager::configureCandidate` для выборочной загрузки пакетов на старте.
 - **исправлено** `PackageHost` публикует `Packages/Package:<id>/enabled` обычным параметром вместо `accessor`, чтобы переопределения активности пакетов сохранялись в конфигурации.

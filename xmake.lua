@@ -21,13 +21,13 @@ option("lattice_external_tools")
 option_end()
 
 if has_config("lattice_external_tools") then
-    -- lattice-logger and lattice-sysinfo as installed packages, written by the package recipe.
+    -- lattice-messages as an installed package, written by the package recipe.
     includes("packaged.lua")
     if has_config("lattice_build_extras") then
         add_requires("lbm-runner", "lattice-test")
     end
 else
-    includes("libs/ltest-app", "libs/lattice-test", "libs/lattice-tools", "libs/lattice-logger", "libs/lattice-sysinfo", "libs/lbm-runner", "libs/lbm-history", "libs/lbm-app")
+    includes("libs/ltest-app", "libs/lattice-test", "libs/lattice-tools", "libs/lattice-messages", "libs/lattice-logger", "libs/lattice-sysinfo", "libs/lbm-runner", "libs/lbm-history", "libs/lbm-app")
 end
 
 target("Lattice")
@@ -37,7 +37,7 @@ target("Lattice")
     add_defines("LATTICE_BUILDING_LIBRARY")
 
     add_files("kernel/**.cpp")
-    add_deps("lattice-logger", "lattice-sysinfo", {public = true})
+    add_deps("lattice-messages", {public = true})
     -- Finds its shared deps beside itself: Ubuntu links with --as-needed, so a binary may not list them.
     add_rpathdirs("@loader_path")
 

@@ -5,6 +5,7 @@
 #include <Lattice/kernel/PackageHost.hpp>
 #include <Lattice/kernel/Runtime.hpp>
 #include <Lattice/tests/TestPackages/SlotImpl/SlotAPI.hpp>
+#include <lattice-messages/Messages.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -650,12 +651,8 @@ TEST(Package_EnableCallbackAndLifecycleLogs, RuntimeFixture,
   REQUIRE(fixture.run_ctx.nodes.registry.get(initial) != nullptr);
 
   std::vector<std::string> logs;
-  const auto sinkId = LogSystem::addSink(
-      [&](const LogEvent &event) { logs.push_back(event.text.render()); });
-  struct SinkGuard {
-    LogSystem::SinkId id;
-    ~SinkGuard() { LogSystem::removeSink(id); }
-  } sinkGuard{sinkId};
+  MessageSubscription subscription(
+      [&](const Message &msg) { logs.emplace_back(msg.text); });
 
   const ExportId disableId =
       fixture.run_ctx.nodes.exports.find(host.node(), "disable");

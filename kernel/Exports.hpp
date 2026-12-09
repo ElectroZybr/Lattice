@@ -24,7 +24,7 @@
 #include <Lattice/kernel/Compiler.hpp>
 #include <Lattice/kernel/Consts.hpp>
 #include <Lattice/kernel/Mutations.hpp>
-#include <lattice-logger/Logger.hpp>
+#include <lattice-messages/Messages.hpp>
 #include <lattice-tools/Exception.hpp>
 #include <lattice-tools/Param.hpp>
 #include <lattice-tools/TypeName.hpp>
@@ -1524,8 +1524,7 @@ public:
       tree.node(std::format("{}{}<mut2> = {}</>", kind, entry.name, value), 0);
     }
 
-    Logger::message(tree.format());
-    Logger::blank();
+    Message::info("Exports", "\n" + tree.format().plain());
   }
 
 private:
@@ -1653,19 +1652,19 @@ private:
         std::string reason;
         if (!detail::coerceLinkValue(value, comp, destIndex, converted,
                                      reason)) {
-          Logger::warning("Exports",
-                          "'{}' does not take the value of '{}' it follows: {}",
-                          exports_[follower].name, exports_[id].name, reason);
+          Message::warning(
+              "Exports", "'{}' does not take the value of '{}' it follows: {}",
+              exports_[follower].name, exports_[id].name, reason);
           continue;
         }
         applied = &converted;
       }
       const Param &param = params_[exports_[follower].slot];
       if (const auto result = param.set(param.object, *applied); !result) {
-        Logger::warning("Exports",
-                        "'{}' does not take the value of '{}' it follows: {}",
-                        exports_[follower].name, exports_[id].name,
-                        result.rejection().message);
+        Message::warning("Exports",
+                         "'{}' does not take the value of '{}' it follows: {}",
+                         exports_[follower].name, exports_[id].name,
+                         result.rejection().message);
         continue;
       }
       answered(follower);
@@ -1797,7 +1796,7 @@ private:
           // not when the node goes with its own links
           if (std::ranges::find(brokenLinks_, follower) == brokenLinks_.end())
             brokenLinks_.push_back(follower);
-          Logger::warning(
+          Message::warning(
               "Exports",
               "'{}' follows '{}', which is gone: it keeps its last value",
               exports_[follower].name, followed->second.link.name);

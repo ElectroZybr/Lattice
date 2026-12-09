@@ -9,7 +9,7 @@
 #include <chrono>
 #include <exception>
 #include <format>
-#include <lattice-logger/Logger.hpp>
+#include <lattice-messages/Messages.hpp>
 #include <ranges>
 #include <thread>
 
@@ -449,7 +449,8 @@ void NodeOps::reconnectBrokenLinks() {
     if (target == InvalidExportId || !candidates.empty())
       continue;
     if (nodeSystem_.exports.reconnect(id, target, linkName, component))
-      Logger::info("Exports", "'{}' reconnected to '{}'", exportName, linkName);
+      Message::info("Exports", "'{}' reconnected to '{}'", exportName,
+                    linkName);
   }
 }
 
@@ -630,7 +631,7 @@ void NodeOps::destroyBranch(NodeId id) {
   const NodeId parent = nodeSystem_.registry.require(id).parent;
   nodeSystem_.dependencies.removeNode(id);
   nodeSystem_.registry.destroy(id);
-  Logger::info("NodeOps", "removed node '{}'", label);
+  Message::info("NodeOps", "removed node '{}'", label);
   std::erase(dirty_, id);
   std::erase(configured_, id);
   std::erase_if(observations_, [id](const auto &entry) {

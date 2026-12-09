@@ -4,7 +4,7 @@ package("lattice-logger")
     on_source(function (package)
         import("sources", {rootdir = path.join(package:scriptdir(), "../..")})(package)
     end)
-    add_deps("lattice-tools")
+    add_deps("lattice-tools", "lattice-messages")
     add_configs("shared", {description = "Build a shared library", default = true, type = "boolean", readonly = true})
     add_links("lattice-logger")
 
@@ -23,7 +23,7 @@ package("lattice-logger")
         local script = io.readfile(path.join(build_root, "xmake.lua"))
         local stubs = import("stubs", {rootdir = path.join(package:scriptdir(), "../..")})
         io.writefile(path.join(build_root, "xmake.lua"),
-            'set_languages("c++23")\nadd_rules("mode.debug", "mode.release")\n' .. stubs(package, {"lattice-tools"}) .. script)
+            'set_languages("c++23")\nadd_rules("mode.debug", "mode.release")\n' .. stubs(package, {"lattice-tools", "lattice-messages"}) .. script)
         -- Without its own xmake.lua the nested xmake would climb to a parent project and hang there.
         assert(os.isfile(path.join(build_root, "xmake.lua")), "no sources staged in " .. build_root)
         os.cd(build_root)

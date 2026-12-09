@@ -4,93 +4,93 @@
 #include <vector>
 
 #include <Lattice/kernel/DynamicLibrary.hpp>
-#include <lattice-logger/Logger.hpp>
-
+#include <lattice-messages/Messages.hpp>
 
 class DLLoader {
 public:
-    bool load(const std::filesystem::path& path, std::string_view suffix) {
-        if (std::filesystem::is_regular_file(path)) {
-            return loadLibrary(path);
-        }
-
-        if (std::filesystem::is_directory(path)) {
-            for (const auto& entry :
-                std::filesystem::recursive_directory_iterator(path)) {
-
-                if (!entry.is_regular_file())
-                    continue;
-
-                const auto& file = entry.path();
-
-                if (file.extension() != DynamicLibrary::extension())
-                    continue;
-
-                if (!suffix.empty() &&
-                    !file.stem().string().ends_with(suffix))
-                    continue;
-
-                loadLibrary(file);
-            }
-
-            return true;
-        }
-
-        Logger::error("DLLoader", "Path '{}' does not exist", path.string());
-        return false;
+  bool load(const std::filesystem::path &path, std::string_view suffix) {
+    if (std::filesystem::is_regular_file(path)) {
+      return loadLibrary(path);
     }
 
-    DynamicLibrary* loadLibrary(const std::filesystem::path& path) {
-        auto library = std::make_unique<DynamicLibrary>();
+    if (std::filesystem::is_directory(path)) {
+      for (const auto &entry :
+           std::filesystem::recursive_directory_iterator(path)) {
 
-        if (!library->open(path)) {
-            Logger::error("DLLoader", "Failed to open '{}': {}", path.string(), library->lastError());
-            return nullptr;
-        }
+        if (!entry.is_regular_file())
+          continue;
 
-        DynamicLibrary* result = library.get();
-        libraries.push_back(std::move(library));
-        return result;
+        const auto &file = entry.path();
+
+        if (file.extension() != DynamicLibrary::extension())
+          continue;
+
+        if (!suffix.empty() && !file.stem().string().ends_with(suffix))
+          continue;
+
+        loadLibrary(file);
+      }
+
+      return true;
     }
 
-    DynamicLibrary* find(std::string_view name) {
-        for (auto& library : libraries) {
-            if (library->path.stem() == name)
-                return library.get();
-        }
+    Lattice::Message::error("DLLoader", "Path '{}' does not exist",
+                            path.string());
+    return false;
+  }
 
-        return nullptr;
+  DynamicLibrary *loadLibrary(const std::filesystem::path &path) {
+    auto library = std::make_unique<DynamicLibrary>();
+
+    if (!library->open(path)) {
+      Lattice::Message::error("DLLoader", "Failed to open '{}': {}",
+                              path.string(), library->lastError());
+      return nullptr;
     }
 
-    bool unload(const DynamicLibrary* library) {
-        if (!library)
-            return false;
+    DynamicLibrary *result = library.get();
+    libraries.push_back(std::move(library));
+    return result;
+  }
 
-        for (auto it = libraries.begin(); it != libraries.end(); ++it) {
-            if (it->get() != library)
-                continue;
-
-            libraries.erase(it);
-            return true;
-        }
-
-        return false;
+  DynamicLibrary *find(std::string_view name) {
+    for (auto &library : libraries) {
+      if (library->path.stem() == name)
+        return library.get();
     }
 
-    bool unload(std::string_view name) {
-        for (auto it = libraries.begin(); it != libraries.end(); ++it) {
-            if ((*it)->path.stem() != name)
-                continue;
+    return nullptr;
+  }
 
-            libraries.erase(it);
-            return true;
-        }
+  bool unload(const DynamicLibrary *library) {
+    if (!library)
+      return false;
 
-        return false;
+    for (auto it = libraries.begin(); it != libraries.end(); ++it) {
+      if (it->get() != library)
+        continue;
+
+      libraries.erase(it);
+      return true;
     }
 
-    ~DLLoader() = default;
+    return false;
+  }
+
+  bool unload(std::string_view name) {
+    for (auto it = libraries.begin(); it != libraries.end(); ++it) {
+      if ((*it)->path.stem() != name)
+        continue;
+
+      libraries.erase(it);
+      return true;
+    }
+
+    return false;
+  }
+
+  ~DLLoader() = default;
 
 private:
-    std::vector<std::unique_ptr<DynamicLibrary>> libraries;
+  std::vector<std::unique_ptr<DynamicLibrary>> libraries;
 };

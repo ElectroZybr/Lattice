@@ -3,7 +3,6 @@
 #include <Lattice/kernel/ObjectBlueprint.hpp>
 #include <Lattice/kernel/PackageHost.hpp>
 #include <Lattice/kernel/PackageManager.hpp>
-#include <lattice-logger/Logger.hpp>
 #include <lattice-tools/Exception.hpp>
 
 #include <algorithm>

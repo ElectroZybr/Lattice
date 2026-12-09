@@ -2,8 +2,7 @@
 #include <Lattice/kernel/PackageCandidate.hpp>
 #include <Lattice/kernel/PackageManager.hpp>
 #include <Lattice/kernel/Requirements.hpp>
-#include <lattice-logger/LogScope.hpp>
-#include <lattice-logger/Logger.hpp>
+#include <lattice-messages/Messages.hpp>
 #include <lattice-tools/Exception.hpp>
 
 #include <algorithm>
@@ -151,8 +150,8 @@ parseManifestFile(const std::filesystem::path &file) {
   }
 
   if (manifest.id.empty()) {
-    Logger::error("PackageManager", "'{}' declares a package without id",
-                  file.string());
+    Message::error("PackageManager", "'{}' declares a package without id",
+                   file.string());
     return std::nullopt;
   }
   if (manifest.name.empty())
@@ -234,7 +233,7 @@ bool PackageManager::registerManifestDirectory(
   const std::string id = candidate.manifest.id;
   const Version version = candidate.manifest.version;
   candidates_.emplace(id, std::move(candidate));
-  Logger::info(tag, "Found package manifest: {} v{}", id, version.str());
+  Message::info(tag, "Found package manifest: {} v{}", id, version.str());
   return true;
 }
 
@@ -243,19 +242,19 @@ bool PackageManager::registerLibraryFile(const std::filesystem::path &file) {
   // stay loaded.
   DynamicLibrary probe;
   if (!probe.open(file)) {
-    Logger::error(tag, "Failed to probe '{}': {}", file.string(),
-                  probe.lastError());
+    Message::error(tag, "Failed to probe '{}': {}", file.string(),
+                   probe.lastError());
     return false;
   }
 
   const auto *package = probe.symbol<const Package *>(packageSymbol);
   if (!package) {
-    Logger::warning(tag, "'{}' has no package metadata ({}); skipped",
-                    file.string(), packageSymbol);
+    Message::warning(tag, "'{}' has no package metadata ({}); skipped",
+                     file.string(), packageSymbol);
     return false;
   }
   if (package->id.empty()) {
-    Logger::error(tag, "'{}' declares a package without id", file.string());
+    Message::error(tag, "'{}' declares a package without id", file.string());
     return false;
   }
   if (candidates_.contains(std::string(package->id)))
@@ -272,14 +271,14 @@ bool PackageManager::registerLibraryFile(const std::filesystem::path &file) {
   const std::string id = candidate.manifest.id;
   const Version version = candidate.manifest.version;
   candidates_.emplace(id, std::move(candidate));
-  Logger::info(tag, "Found package: {} v{}", id, version.str());
+  Message::info(tag, "Found package: {} v{}", id, version.str());
   return true;
 }
 
 size_t PackageManager::discover(const std::filesystem::path &path) {
   if (!std::filesystem::is_directory(path)) {
-    Logger::warning(tag, "Package directory '{}' does not exist",
-                    path.string());
+    Message::warning(tag, "Package directory '{}' does not exist",
+                     path.string());
     return 0;
   }
 
@@ -361,7 +360,7 @@ void PackageManager::checkCandidates() {
 bool PackageManager::canLoad(const std::string &id) {
   auto it = candidates_.find(id);
   if (it == candidates_.end()) {
-    Logger::error(tag, "PackageCandidate '{}' not found", id);
+    Message::error(tag, "PackageCandidate '{}' not found", id);
     return false;
   }
 
@@ -382,7 +381,7 @@ bool PackageManager::canLoad(const std::string &id) {
     return false;
 
   if (package.status == LoadStatus::DependencyCycle) {
-    Logger::error(tag, "Circular dependency detected at '{}'", id);
+    Message::error(tag, "Circular dependency detected at '{}'", id);
     return false;
   }
 
@@ -400,7 +399,7 @@ bool PackageManager::canLoad(const std::string &id) {
                           std::format("Needs kernel API {}, host is {}",
                                       package.manifest.kernelApi.str(),
                                       kernelApi.str())};
-    Logger::error(tag, "Package '{}' {}", id, package.diagnostic.message);
+    Message::error(tag, "Package '{}' {}", id, package.diagnostic.message);
     return false;
   }
 
@@ -410,8 +409,8 @@ bool PackageManager::canLoad(const std::string &id) {
       package.status = LoadStatus::MissingDependency;
       package.diagnostic = {LoadStatus::MissingDependency, dep.id,
                             std::format("Missing dependency '{}'", dep.id)};
-      Logger::error(tag, "Missing dependency '{}' for package '{}'", dep.id,
-                    id);
+      Message::error(tag, "Missing dependency '{}' for package '{}'", dep.id,
+                     id);
       return false;
     }
 
@@ -422,7 +421,7 @@ bool PackageManager::canLoad(const std::string &id) {
                             std::format("Requires '{}' {}, found v{}", dep.id,
                                         dep.requirement.requirement,
                                         dependency.manifest.version.str())};
-      Logger::error(tag, "Package '{}' {}", id, package.diagnostic.message);
+      Message::error(tag, "Package '{}' {}", id, package.diagnostic.message);
       return false;
     }
 
@@ -430,8 +429,8 @@ bool PackageManager::canLoad(const std::string &id) {
       package.status = LoadStatus::MissingDependency;
       package.diagnostic = {LoadStatus::MissingDependency, dep.id,
                             std::format("Dependency '{}' is disabled", dep.id)};
-      Logger::error(tag, "Package '{}' requires disabled dependency '{}'", id,
-                    dep.id);
+      Message::error(tag, "Package '{}' requires disabled dependency '{}'", id,
+                     dep.id);
       return false;
     }
 
@@ -440,15 +439,15 @@ bool PackageManager::canLoad(const std::string &id) {
       package.diagnostic = {dependency.status, dep.id,
                             std::format("Dependency '{}' cannot be loaded: {}",
                                         dep.id, dependency.diagnostic.message)};
-      Logger::error(tag, "Dependency '{}' cannot be loaded for package '{}'",
-                    dep.id, id);
+      Message::error(tag, "Dependency '{}' cannot be loaded for package '{}'",
+                     dep.id, id);
       return false;
     }
   }
 
   package.status = LoadStatus::Valid;
   package.diagnostic = {};
-  Logger::ok(tag, "Dependency check passed: {}", id);
+  Message::ok(tag, "Dependency check passed: {}", id);
   return true;
 }
 
@@ -497,18 +496,18 @@ uint16_t PackageManager::loadCandidates() {
           std::format("Dependency '{}' is not loaded", missingDep)};
       continue;
     }
-    LogScope scope(tag, "Loading '{}'", candidate->manifest.id);
+    MessageScope scope(tag, "Loading '{}'", candidate->manifest.id);
     if (loadPackage(candidate)) {
       scope.finish("Loaded package '{}'", candidate->manifest.id);
       loadedPackages++;
     } else {
-      scope.finishError("failed to load package '{}'", candidate->manifest.id);
+      scope.fail("failed to load package '{}'", candidate->manifest.id);
     }
   }
   if (!loadedPackages)
-    Logger::warning(tag, "No packages could be loaded");
+    Message::warning(tag, "No packages could be loaded");
   else
-    Logger::info(tag, "Loaded packages: {}", loadedPackages);
+    Message::info(tag, "Loaded packages: {}", loadedPackages);
   return loadedPackages;
 }
 
@@ -532,7 +531,7 @@ bool PackageManager::loadPackage(PackageCandidate *candidate) {
         LoadStatus::Failed,
         {},
         std::format("Library '{}' not found", candidate->libraryPath.string())};
-    Logger::error(tag, "{}", candidate->diagnostic.message);
+    Message::error(tag, "{}", candidate->diagnostic.message);
     return false;
   }
 
@@ -565,7 +564,7 @@ bool PackageManager::loadPackage(PackageCandidate *candidate) {
                              std::format("Missing '{}' metadata symbol in '{}'",
                                          packageSymbol,
                                          candidate->libraryPath.string())};
-    Logger::error(tag, "{}", candidate->diagnostic.message);
+    Message::error(tag, "{}", candidate->diagnostic.message);
     candidate->status = LoadStatus::Failed;
     closeOnFailure();
     return false;
@@ -577,7 +576,7 @@ bool PackageManager::loadPackage(PackageCandidate *candidate) {
         {},
         std::format("Library id '{}' does not match manifest id '{}'",
                     package->id, candidate->manifest.id)};
-    Logger::error(tag, "{}", candidate->diagnostic.message);
+    Message::error(tag, "{}", candidate->diagnostic.message);
     candidate->status = LoadStatus::Failed;
     closeOnFailure();
     return false;
@@ -592,7 +591,7 @@ bool PackageManager::loadPackage(PackageCandidate *candidate) {
                              {},
                              std::format("compose symbol not found in '{}'",
                                          candidate->libraryPath.string())};
-    Logger::error(tag, "{}", candidate->diagnostic.message);
+    Message::error(tag, "{}", candidate->diagnostic.message);
     candidate->status = LoadStatus::Failed;
     closeOnFailure();
     return false;
@@ -632,8 +631,8 @@ bool PackageManager::loadPackage(PackageCandidate *candidate) {
   } catch (const std::exception &error) {
     blueprints = std::move(snapshot);
     candidate->diagnostic = {LoadStatus::Failed, {}, error.what()};
-    Logger::error(tag, "Registration failed for '{}': {}",
-                  candidate->manifest.id, error.what());
+    Message::error(tag, "Registration failed for '{}': {}",
+                   candidate->manifest.id, error.what());
     candidate->status = LoadStatus::Failed;
     closeOnFailure();
     return false;
@@ -775,7 +774,7 @@ bool PackageManager::enableInternal(std::string_view id, bool recursive,
   if (!allowRestartRequired &&
       it->second.manifest.lifecycle == PackageLifecycle::RestartRequired) {
     it->second.enabled = true;
-    Logger::info(tag, "Package '{}' will be enabled after restart", key);
+    Message::info(tag, "Package '{}' will be enabled after restart", key);
     return true;
   }
 
@@ -803,7 +802,7 @@ bool PackageManager::enableInternal(std::string_view id, bool recursive,
       throw Error("Failed to load package '{}': {}", nextId,
                   candidate.diagnostic.message);
     }
-    Logger::info(tag, "Loaded package '{}'", nextId);
+    Message::info(tag, "Loaded package '{}'", nextId);
     if (loaded)
       loaded->push_back(nextId);
   }
@@ -855,7 +854,7 @@ bool PackageManager::unload(std::string_view id, bool cascade,
                   id);
     rootCandidate.enabled = false;
     if (rootCandidate.status == LoadStatus::Loaded)
-      Logger::info(tag, "Package '{}' will be disabled after restart", key);
+      Message::info(tag, "Package '{}' will be disabled after restart", key);
     return true;
   }
   if (rootCandidate.status == LoadStatus::Disabled) {
@@ -1172,8 +1171,8 @@ void PackageManager::finalizeUnload(PackageCandidate &candidate) {
 
   candidate.status = LoadStatus::Disabled;
   candidate.diagnostic = {};
-  Logger::info(tag, "{} package '{}'", closedLibrary ? "Unloaded" : "Disabled",
-               candidate.manifest.id);
+  Message::info(tag, "{} package '{}'", closedLibrary ? "Unloaded" : "Disabled",
+                candidate.manifest.id);
 }
 
 size_t PackageManager::finishUnloads() {
