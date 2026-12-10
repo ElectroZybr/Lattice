@@ -1,5 +1,7 @@
 #include <Lattice/tests/RuntimeFixture.hpp>
 #include <lattice-test/Tests.hpp>
+#include <lattice-tools/Color.hpp>
+#include <lattice-tools/TextFormatter.hpp>
 
 #include <Lattice/Lattice.hpp>
 
@@ -306,6 +308,34 @@ TEST(Exports_OverrideValueNotifiesOverrideAndFollows, RuntimeFixture,
                       }));
 
   exports.unobserveParameters(token);
+}
+
+TEST(Color_RgbParameterCodec, RuntimeFixture,
+     "Rgb should be read as #rrggbb, keep floats after a set and refuse text "
+     "that is no color.") {
+  Rgb color = Rgb::hex(0xf2f2f5);
+  const ExportId id = fixture.build(fixture.root).param("color", color);
+
+  REQUIRE(fixture.run_ctx.nodes.exports.value(id).get<std::string>() ==
+          "#f2f2f5");
+  REQUIRE(fixture.run_ctx.nodes.exports.set(id, Value{"#FF8000"}));
+  REQUIRE(color.r == 1.0f);
+  REQUIRE(color.g == 128.0f / 255.0f);
+  REQUIRE(color.b == 0.0f);
+  REQUIRE(!fixture.run_ctx.nodes.exports.set(id, Value{"#ff8000 bold"}));
+  REQUIRE(!fixture.run_ctx.nodes.exports.set(id, Value{glm::vec3{1.0f}}));
+  REQUIRE(color.hex() == 0xff8000u);
+}
+
+TEST(TextFormatter_StyleParameterCodec, RuntimeFixture,
+     "TextStyle should remain an ordinary parameter through ParamAdapter.") {
+  TextStyle style = TextStyle::Bold | TextStyle::rgb(0x7aa2f7);
+  const ExportId id = fixture.build(fixture.root).param("style", style);
+
+  REQUIRE(fixture.run_ctx.nodes.exports.value(id).get<std::string>() ==
+          "#7aa2f7 bold");
+  REQUIRE(fixture.run_ctx.nodes.exports.set(id, Value{"#f7768e dim"}));
+  REQUIRE(style == (TextStyle::Dim | TextStyle::rgb(0xf7768e)));
 }
 
 } // namespace Lattice

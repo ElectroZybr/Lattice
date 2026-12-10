@@ -330,7 +330,7 @@ private:
     if (type == InvalidBlueprintId)
       throw Exception<Runtime>("Unknown blueprint '{}'", blueprint);
 
-    NodeId selected = InvalidNodeId;
+    std::vector<NodeId> matches;
     for (NodeId child : run_ctx.nodes.registry.children(parent)) {
       const auto &node = run_ctx.nodes.registry.require(child);
       if (node.state == NodeState::Retiring ||
@@ -338,13 +338,19 @@ private:
           (name && node.name != *name))
         continue;
 
-      if (selected != InvalidNodeId)
-        throw Exception<Runtime>(
-            "Child '{}' is ambiguous under node #{}; specify its name",
-            blueprint, parent);
-
-      selected = child;
+      matches.push_back(child);
     }
+
+    if (matches.size() > 1) {
+      std::string list;
+      for (const NodeId id : matches)
+        list += "\n- " + run_ctx.nodes.ops.stringPath(id);
+      throw Exception<Runtime>(
+          "Child '{}' is ambiguous under node #{}; choose one of:{}", blueprint,
+          parent, list);
+    }
+
+    const NodeId selected = matches.empty() ? InvalidNodeId : matches.front();
 
     if (selected == InvalidNodeId) {
       if (name)
@@ -408,8 +414,13 @@ private:
     std::vector<std::string> candidates;
     const ExportId id =
         ExportsView{run_ctx.nodes}.findLinked(root, normalized, candidates);
-    if (!candidates.empty())
-      throw Exception<Runtime>("Ambiguous parameter path '{}'", path);
+    if (!candidates.empty()) {
+      std::string list;
+      for (const auto &c : candidates)
+        list += "\n- " + c;
+      throw Exception<Runtime>(
+          "Ambiguous parameter path '{}'; choose one of:{}", path, list);
+    }
     const Export *entry = run_ctx.nodes.exports.get(id);
     if (!entry || entry->owner == InvalidNodeId ||
         entry->kind != ExportKind::Param)
@@ -505,9 +516,14 @@ private:
         std::vector<std::string> candidates;
         const ExportId target = ExportsView{run_ctx.nodes}.findLinked(
             owner, targetName, candidates);
-        if (!candidates.empty())
-          throw Exception<Runtime>("Ambiguous link target '{}' for '{}'",
-                                   item.rawValue, item.path);
+        if (!candidates.empty()) {
+          std::string list;
+          for (const auto &c : candidates)
+            list += "\n- " + c;
+          throw Exception<Runtime>(
+              "Ambiguous link target '{}' for '{}'; choose one of:{}",
+              item.rawValue, item.path, list);
+        }
         if (target == InvalidExportId)
           throw Exception<Runtime>("Unknown link target '{}' for '{}'",
                                    item.rawValue, item.path);

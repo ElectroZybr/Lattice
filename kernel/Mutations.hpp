@@ -188,6 +188,13 @@ public:
   bool recording() const noexcept {
     return mutations_ && mutations_->recording();
   }
+  uint64_t observe(Mutations::Observer callback) const {
+    return mutations_ ? mutations_->observe(std::move(callback)) : 0;
+  }
+  void unobserve(uint64_t token) const {
+    if (mutations_)
+      mutations_->unobserve(token);
+  }
   void beginGroup(std::string label, std::string category = {},
                   std::string coalesceKey = {}) const {
     if (mutations_)

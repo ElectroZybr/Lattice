@@ -56,7 +56,7 @@ TEST(SlotComposition_InferredAPIAndSnapshots, RuntimeFixture) {
     REQUIRE(ref.id() == slot.id());
     REQUIRE(root.require<ComposedAPI>("renderer").id() == ref.id());
     REQUIRE(root.find<ComposedAPI>("renderer").id() == ref.id());
-    REQUIRE(root.collect<ComposedAPI>().size() == 1);
+    REQUIRE(NodeConfigure(fixture.root, fixture.run_ctx.nodes, fixture.root).collect<ComposedAPI>().size() == 1);
     REQUIRE(root.focus<ComposedAPI>().ref().id() == ref.id());
     REQUIRE(fixture.run_ctx.nodes.registry.require(slot.id()).object.ptr != nullptr);
     const auto count = fixture.run_ctx.nodes.registry.children(slot.id()).size();

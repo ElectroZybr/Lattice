@@ -104,8 +104,9 @@ struct Logger {
 
 class Dashboard {
 public:
-    Dashboard(std::vector<Sampler*> samplers, Logger* logger)
-        : samplers_(std::move(samplers)), logger_(logger) {}
+    explicit Dashboard(Logger* logger)
+        : logger_(logger) {}
+    void setSources(std::vector<Sampler*> samplers) { samplers_ = std::move(samplers); }
     std::size_t sources() const { return samplers_.size(); }
     bool hasLogger() const { return logger_ != nullptr; }
 

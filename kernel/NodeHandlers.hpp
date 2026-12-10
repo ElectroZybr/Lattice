@@ -72,6 +72,38 @@ public:
   template <class Field, class Owner, class Setter>
   ParamBuild<Field> param(std::string_view name, Field Owner::*member,
                           Setter &&setter);
+  /// A read-only derived param from a const getter method; locked by default.
+  template <class Result, class Owner>
+  ParamBuild<std::remove_cvref_t<Result>>
+  param(std::string_view name, Result (Owner::*getter)() const);
+  /// A derived param from a getter method and a setter (T&, const Value&) ->
+  /// ParamResult.
+  template <class Result, class Owner, class Setter>
+  ParamBuild<std::remove_cvref_t<Result>> param(std::string_view name,
+                                                Result (Owner::*getter)() const,
+                                                Setter &&setter);
+  /// A derived param with getter, setter, and dynamic options provider.
+  template <class Result, class Owner, class Setter, class Options>
+  ParamBuild<std::remove_cvref_t<Result>>
+  param(std::string_view name, Result (Owner::*getter)() const, Setter &&setter,
+        Options &&options);
+  /// A read-only derived param from a callable (const T&) -> ValueT; locked by
+  /// default.
+  template <class Getter>
+    requires(!std::is_member_pointer_v<std::decay_t<Getter>> &&
+             std::is_invocable_v<std::decay_t<Getter> &, const T &>)
+  auto param(std::string_view name, Getter &&getter);
+  /// A derived param from a callable getter and a setter.
+  template <class Getter, class Setter>
+    requires(!std::is_member_pointer_v<std::decay_t<Getter>> &&
+             std::is_invocable_v<std::decay_t<Getter> &, const T &>)
+  auto param(std::string_view name, Getter &&getter, Setter &&setter);
+  /// A derived param from a callable getter, setter, and options provider.
+  template <class Getter, class Setter, class Options>
+    requires(!std::is_member_pointer_v<std::decay_t<Getter>> &&
+             std::is_invocable_v<std::decay_t<Getter> &, const T &>)
+  auto param(std::string_view name, Getter &&getter, Setter &&setter,
+             Options &&options);
   /// Run this object's exports (params, actions, tables) on the thread of
   /// `queue`: `queue->call(work)` runs work there and returns when it is done;
   /// with `queue->post(work)` plain param writes are handed over without
@@ -114,23 +146,9 @@ public:
   void status(const Status &status);
 };
 
-// Optional and collection arguments are snapshots of existing objects.
+// Optional arguments are snapshots of existing objects.
 template <typename T> struct OptionalRef : Ref<T> {
   using Ref<T>::Ref;
-};
-
-template <typename T> class Selection {
-public:
-  Selection() = default;
-  explicit Selection(std::vector<Ref<T>> values) : items_(std::move(values)) {}
-  std::size_t size() const noexcept { return items_.size(); }
-  bool empty() const noexcept { return items_.empty(); }
-  const Ref<T> &operator[](std::size_t index) const { return items_[index]; }
-  auto begin() const noexcept { return items_.begin(); }
-  auto end() const noexcept { return items_.end(); }
-
-private:
-  std::vector<Ref<T>> items_;
 };
 
 /**
@@ -167,6 +185,36 @@ public:
   /// Composition of an Implementation: builds it on the slot and checks its
   /// API.
   template <auto Compose> static uint32_t compose(::NodeBuild &branch);
+};
+
+/**
+ * Dynamic 0..N children of one API owned by a single branch.
+ *
+ * Unlike Builder, Collection operates strictly within its own parent branch and
+ * resolves implementations from the registered catalog of T (or T itself when
+ * composable without separate implementations).
+ */
+template <typename T> class Collection {
+  NodeSystem *runtime_ = nullptr;
+  NodeId owner_ = InvalidNodeId;
+  uint64_t ownerGeneration_ = 0;
+  BlueprintId api_ = InvalidBlueprintId;
+
+public:
+  Collection() = default;
+  Collection(NodeSystem &runtime, NodeId owner, BlueprintId api);
+
+  bool valid() const noexcept;
+  explicit operator bool() const noexcept { return valid(); }
+  NodeId owner() const noexcept { return owner_; }
+
+  std::vector<std::string> implementations() const;
+  NodeId add(std::string_view name, std::string_view implementation = {}) const;
+  bool remove(std::string_view name) const;
+  bool remove(NodeId child) const;
+  bool contains(std::string_view name) const;
+  std::vector<std::string> names() const;
+  Ref<T> find(std::string_view name) const;
 };
 
 /// An Implementation of API built by `Compose(NodeBuild&)`, which returns the
@@ -241,3 +289,6 @@ using Lattice::Slot;
 
 /// контекстный выбор существующего объекта в scope ветки
 using Lattice::Focus;
+
+/// динамическая коллекция дочерних узлов одного API в пределах ветки
+using Lattice::Collection;

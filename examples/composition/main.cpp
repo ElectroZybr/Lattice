@@ -84,8 +84,9 @@ int main(int argc, char** argv) {
         nodes.builder.del(branch, slowId);
         nodes.ops.maintain();
         check(!nodes.registry.get(slowId), "Slow branch was not removed");
-        check(!nodes.registry.get(dashboardId), "Snapshot consumer must retire with its source");
-        std::cout << "Dashboard snapshot retired with slow branch\n";
+        check(nodes.registry.get(dashboardId) != nullptr, "Dashboard must survive when only a sampler leaves");
+        check(dashboard->sources() == 1, "configure must update Dashboard sources after removal");
+        std::cout << "Dashboard reconfigured after slow branch removal\n";
         fastSimulation->step();
         check(std::abs(fastStorage->particles.front().position - 2.65625) < 1e-9, "Surviving run mismatch");
         check(cpu->submissions == 4 && gpu->submissions == 5, "Device snapshot/counter mismatch");

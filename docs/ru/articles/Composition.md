@@ -94,6 +94,16 @@ scene.emplace<Camera>("front");
 viewport.focus<Camera>();                 // вьюпорт под сценой выбирает среди её камер
 ```
 
+**Заимствование кандидатов из другой ветки.** Если потребитель живёт в другой ветке дерева
+(например, вьюпорт под `Shell` или панелью UI, а не под `Scene`), `candidatesFrom<T>(source)`
+делает кандидатов роли `T` из `source` видимыми для фокусов внутри этой ветки:
+
+```cpp
+auto scene = viewport.mount<Scene>();
+viewport.candidatesFrom<Camera>(scene);
+viewport.focus<Camera>();                 // выбирает среди камер смонтированной сцены
+```
+
 `branch.focus<T>(ref)` выбирает существующий экземпляр (`NodeId`) для контекстной роли.
 Слот выбирает реализацию API. В композиции объявляется только он сам —
 `root.addSlot<Renderer>("renderer")`; варианты — реализации `Renderer`, которые пакеты
@@ -149,7 +159,7 @@ request.param("answer", request->answer).choices({"reject", "once", "trust"}).aw
 ```cpp
 auto selected = run.focus<Device>();
 auto device = run.mount<Device>();
-auto renderer = run.emplace<Renderer>("renderer", device.ref());
+auto renderer = run.emplace<Renderer>("renderer", device);
 ```
 
 `Focus<T>` — копируемый runtime handle решения. Его `get()` отражает последующие
@@ -157,16 +167,15 @@ auto renderer = run.emplace<Renderer>("renderer", device.ref());
 ошибку при Missing/Ambiguous. Handle scope перестаёт быть валиден после удаления
 ветки, даже если её NodeId затем используется повторно.
 
-`mount` разрешает shared-объект и сохраняет зависимость ветки. Передача `ref()`
-в `emplace` дополнительно связывает сам создаваемый объект с поставщиком.
-Изменение Focus не меняет полученные раньше `Ref` и обычные C++ ссылки.
+`mount` разрешает shared-объект, сохраняет зависимость ветки и возвращает `Ref<T>`.
+Передача этого `Ref<T>` в `emplace` дополнительно связывает сам создаваемый объект
+с поставщиком. Изменение Focus не меняет полученные раньше `Ref` и обычные C++ ссылки.
 
 | Значение | После изменения Context/дерева |
 | --- | --- |
 | `Focus<T>` | Разрешает текущий выбор |
 | `Ref<T>` / ссылка конструктора | Продолжает обозначать прежний экземпляр |
 | `find<T>()` | Снимок найденного объекта или отсутствия |
-| `children<T>()`, `collect<T>()` | Снимок набора на момент запроса |
 
 Запросы не создают недостающих объектов. Зависимости снимков записываются при
 передаче в `emplace`, у потребителя, и живут вместе с ним. Удаление поставщика
@@ -185,9 +194,11 @@ auto renderer = run.emplace<Renderer>("renderer", device.ref());
 * изменилась роль Context, которую он прочитал через `focus`/`focusId`. Изменения других
   ролей его не будят: состав дерева и выбор в Context учитываются раздельно.
 
-`NodeConfigure` только читает дерево (`self`, `children`, `collect`, `childNodes`,
-`collectNodes`, `find`, `require`, `focus`, `owner`) и не создаёт узлы. Возвращаются
-только активные построенные объекты. Результаты не записываются как зависимости:
+`NodeConfigure` только читает дерево (`self`, `name`, `path`, `children`, `collect`, `childNodes`,
+`collectNodes`, `candidates`, `candidateNodes`, `find`, `require`, `focus`, `owner`) и не создаёт узлы. Возвращаются
+только активные построенные объекты. `candidates<T>()` и `candidateNodes<T>()` возвращают всех
+видимых кандидатов роли в Context (не закрепляя единственного кандидата) и будят `configure` при
+появлении или уходе кандидатов. Результаты не записываются как зависимости:
 уход найденного объекта переконфигурирует потребителя, а не завершает его.
 
 `maintain` вызывает `configure` до удаления retiring-узлов, а удаление вне `maintain`
@@ -276,6 +287,21 @@ root.compose("Room::Lamp", "hall");                                 // в compos
 runtime.builder.add(root.id(), blueprints.resolve("Room::Lamp"), "floor"); // в любое время
 // tree: Lamp::desk, Lamp::hall, Lamp::floor; второе "desk" из реализации — отказ: имя занято
 ```
+
+## Динамические коллекции ветки: Collection
+
+Если ветке нужно `0..N` динамических дочерних узлов одного API (`History::Stack`, каналы,
+вложенные элементы), используется `Collection<API>` — аналог `Slot<API>` для нескольких
+экземпляров строго внутри своей ветки:
+
+```cpp
+auto stacks = root.addCollection<Stack>("stacks"); // или root.collection<Stack>()
+stacks.add("main");                                // при 1 реализации или composable-типе
+stacks.add("scene", "History::Stack");             // при нескольких реализациях — имя обязательно
+stacks.remove("main");                             // удаляет только своего активного ребёнка
+```
+
+В паре с `candidates<API>()` и `configure` объекты появляются в коллекции без ручных списков и без доступа к `Builder`.
 
 ## Пересборка: явная последовательность
 
@@ -388,10 +414,16 @@ link.status(link->status);          // узел показывает стату�
 
 ```cpp
 terminal.param("prompt", terminal->style().prompt);     // значение внутри объекта
+counter.param("doubled", &Counter::doubled);            // вычисляемый read-only (locked)
+counter.param("mode", &Counter::getMode, &Counter::setMode, &Counter::modeOptions);
+counter.param("steps", &Counter::steps).watch(counter->revision); // фоновые обновления для maintain
 cli.globalAction("cd", &CLI::changeDirectory, {"path"}); // void(ActionContext&, std::string)
 Lattice::exportTable(atoms);                            // view, addRow, columns, rows, set для Table
 Lattice::exportTable(owner, adapter);                   // те же действия через адаптер std::shared_ptr<Table>
 ```
+
+Вычисляемые параметры (`param(name, getter[, setter[, options]])`) работают и на `ObjectBuild`, и на `NodeBuild`, автоматически уважают `executeOn` объекта и возвращают обычный `ParamBuild` (для `.unit()`, `.locked()`, `.follows()`, `.watch()`).
+Для фоновых счётчиков и вычисляемых параметров реализация может встроить заголовочный `Lattice::Revision` (без runtime) и вызывать `bump()` — в `maintain()` ядро само заметит изменение через `.watch(...)` и уведомит наблюдателей (`ParamChange::Follow`) и последователей без прямого доступа к `Exports`.
 
 Метод может принимать `ActionContext&` первым параметром: остальные параметры становятся
 аргументами действия. У каждого аргумента обязательное имя — последний параметр (`{"path"}`),
@@ -535,6 +567,9 @@ view.link(reload, "/Graphics/main/rebuild");            // действие: в�
   оборванная ссылка, `follows`.
 - `tests/ParamRules_tests.cpp` — правила, отказы, свой сеттер, поток владельца, запись
   без ожидания и её доставка до уничтожения объекта.
+- `tests/Collection_tests.cpp` — динамические коллекции `Collection<API>`, добавление/удаление в ветке, выбор реализации и связка с `candidates<API>()`/`configure`.
+- `tests/KernelExtensions_tests.cpp` — вычисляемые `param`, `Revision::watch`, `candidatesFrom`, `NodeConfigure::candidates`/`name`/`path` и расширенные views.
+- `tests/KernelFixes_tests.cpp` — инварианты реаллокации `Exports`/`Action`, порядок снятия экспортов при `destroyBranch`, замена слота с детьми, защита от дедлоков и списки кандидатов в ошибках неоднозначности.
 
 В [примере](../../../examples/composition/README.md) `slow` наследует CPU, `fast`
 выбирает GPU. Затем Focus ветки `fast` меняется на CPU, но уже созданный интегратор

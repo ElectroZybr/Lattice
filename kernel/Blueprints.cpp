@@ -180,7 +180,7 @@ Blueprints::resolveImplementation(BlueprintId api,
     return api;
 
   const auto select = [&](bool local) {
-    BlueprintId result = InvalidId;
+    std::vector<BlueprintId> matches;
 
     for (BlueprintId id = 0; id < size(); ++id) {
       const Blueprint *blueprint = get(id);
@@ -191,15 +191,19 @@ Blueprints::resolveImplementation(BlueprintId api,
       if (local && blueprint->namespaceName() != nameSpace)
         continue;
 
-      if (result != InvalidId)
-        throw Exception<Blueprints>(
-            "Multiple implementations of '{}': '{}' and '{}'",
-            require(api).name, require(result).name, blueprint->name);
-
-      result = id;
+      matches.push_back(id);
     }
 
-    return result;
+    if (matches.size() > 1) {
+      std::string list;
+      for (const BlueprintId id : matches)
+        list +=
+            (list.empty() ? "" : ", ") + std::format("'{}'", require(id).name);
+      throw Exception<Blueprints>("Multiple implementations of '{}': {}",
+                                  require(api).name, list);
+    }
+
+    return matches.empty() ? InvalidId : matches.front();
   };
 
   if (!nameSpace.empty()) {
@@ -257,7 +261,7 @@ BlueprintId Blueprints::resolve(std::string_view name) const {
   if (name.find("::") != std::string_view::npos)
     return find(name);
 
-  BlueprintId result = InvalidId;
+  std::vector<BlueprintId> matches;
 
   for (BlueprintId id = 0; id < size(); ++id) {
     const Blueprint *blueprint = get(id);
@@ -265,14 +269,18 @@ BlueprintId Blueprints::resolve(std::string_view name) const {
     if (!blueprint || blueprint->shortName() != name)
       continue;
 
-    if (result != InvalidId)
-      throw Exception<Blueprints>("Ambiguous name '{}': '{}' and '{}'", name,
-                                  require(result).name, blueprint->name);
-
-    result = id;
+    matches.push_back(id);
   }
 
-  return result;
+  if (matches.size() > 1) {
+    std::string list;
+    for (const BlueprintId id : matches)
+      list +=
+          (list.empty() ? "" : ", ") + std::format("'{}'", require(id).name);
+    throw Exception<Blueprints>("Ambiguous name '{}': {}", name, list);
+  }
+
+  return matches.empty() ? InvalidId : matches.front();
 }
 
 void Blueprints::addBase(BlueprintId derived, BlueprintId base) {

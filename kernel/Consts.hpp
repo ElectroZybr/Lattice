@@ -5,7 +5,7 @@
 
 namespace Lattice {
 
-enum class NodeKind : uint8_t { Folder, Object, Slot, Binding };
+enum class NodeKind : uint8_t { Folder, Object, Slot };
 
 using NodeId = uint32_t;
 using ExportId = uint32_t;

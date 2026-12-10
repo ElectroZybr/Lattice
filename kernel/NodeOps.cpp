@@ -341,6 +341,7 @@ void NodeOps::retireBranch(NodeId id) {
       if (std::ranges::find(target, nodeId) == target.end())
         target.push_back(nodeId);
   }
+  ++retiringVersion_;
 
   std::exception_ptr failure;
   for (NodeId nodeId : newlyRetiring | std::views::reverse) {
@@ -362,10 +363,14 @@ size_t NodeOps::collectRetired() {
   size_t collected = 0;
 
   for (size_t index = 0; index < retiring_.size();) {
-    const auto ready =
-        std::ranges::all_of(retiring_[index], [this](NodeId nodeId) {
-          return isReadyToDestroy(nodeId);
-        });
+    const auto batch = retiring_[index];
+    const uint64_t version = retiringVersion_;
+    const auto ready = std::ranges::all_of(
+        batch, [this](NodeId nodeId) { return isReadyToDestroy(nodeId); });
+    if (retiringVersion_ != version) {
+      index = 0;
+      continue;
+    }
 
     if (!ready) {
       ++index;
@@ -374,6 +379,7 @@ size_t NodeOps::collectRetired() {
 
     auto nodes = std::move(retiring_[index]);
     retiring_.erase(retiring_.begin() + static_cast<std::ptrdiff_t>(index));
+    ++retiringVersion_;
     ++collected;
 
     // Let owners stop and destroy their objects while owned dependencies live.
@@ -619,10 +625,12 @@ void NodeOps::destroyBranch(NodeId id) {
       label += std::format(":{}", dying.name);
   }
 
-  clearContents(id);
-
+  nodeSystem_.registry.require(id).state = NodeState::Retiring;
   nodeSystem_.context.removeTarget(id);
   nodeSystem_.exports.remove(id);
+  nodeSystem_.choices.onNodeRemoved(id);
+
+  clearContents(id);
 
   if (const ContextScopeId scope = nodeSystem_.context.findScope(id);
       scope != InvalidContextScopeId)
@@ -652,6 +660,9 @@ bool NodeOps::retireObject(NodeId id) {
 }
 
 void NodeOps::clearContents(NodeId id) {
+  if (id == maintainingObject_)
+    throw Exception<NodeOps>(
+        "Cannot synchronously destroy node #{} from its own onMaintain", id);
   beginRetire(id);
   if (service(id) || (id < lifecycle_.size() && lifecycle_[id].ready))
     while (!isReadyToDestroy(id))

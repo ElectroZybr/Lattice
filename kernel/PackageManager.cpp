@@ -941,8 +941,14 @@ bool PackageManager::unload(std::string_view id, bool cascade,
       for (NodeId branch : branchesToRetire)
         recordClosure(branch);
       for (const auto &[pkgId, slotId] : slotsToClear) {
-        for (NodeId dependent : nodes_->dependencies.dependents(slotId))
-          recordClosure(dependent);
+        const auto recordSlotDeps = [&](NodeId target) {
+          for (NodeId dependent : nodes_->dependencies.dependents(target))
+            if (!nodes_->ops.isUnder(dependent, slotId))
+              recordClosure(dependent);
+        };
+        recordSlotDeps(slotId);
+        for (NodeId child : nodes_->ops.collectTree(slotId))
+          recordSlotDeps(child);
       }
 
       if (protectedHost != InvalidNodeId &&
@@ -1012,8 +1018,17 @@ bool PackageManager::unload(std::string_view id, bool cascade,
       if (!slotNode || slotNode->state == NodeState::Retiring)
         continue;
 
-      const auto depSpan = nodes_->dependencies.dependents(slotId);
-      const std::vector<NodeId> slotDeps(depSpan.begin(), depSpan.end());
+      const auto subtree = nodes_->ops.collectTree(slotId);
+      std::vector<NodeId> slotDeps;
+      const auto addExternalDeps = [&](NodeId target) {
+        for (NodeId dep : nodes_->dependencies.dependents(target))
+          if (!nodes_->ops.isUnder(dep, slotId) &&
+              std::ranges::find(slotDeps, dep) == slotDeps.end())
+            slotDeps.push_back(dep);
+      };
+      addExternalDeps(slotId);
+      for (NodeId child : subtree)
+        addExternalDeps(child);
       bool slotOwnerRetired = false;
       for (NodeId dep : slotDeps) {
         if (nodes_->ops.isUnder(slotId, dep))
@@ -1031,6 +1046,14 @@ bool PackageManager::unload(std::string_view id, bool cascade,
       if (const auto scope = nodes_->context.findScope(slotId);
           scope != InvalidContextScopeId)
         nodes_->context.destroyScope(scope);
+      for (auto it = subtree.rbegin(); it != subtree.rend(); ++it) {
+        if (!nodes_->registry.get(*it))
+          continue;
+        nodes_->context.removeTarget(*it);
+        nodes_->exports.remove(*it);
+        nodes_->choices.onNodeRemoved(*it);
+        nodes_->ops.retireObject(*it);
+      }
       nodes_->ops.retireObject(slotId);
       candidates_.at(pkgId).retiringSlots.push_back(slotId);
     }
@@ -1076,10 +1099,22 @@ bool PackageManager::packageNodesGone(const PackageCandidate &candidate) const {
     const auto *slot = nodes_->registry.get(slotId);
     if (!slot)
       continue;
-    if (!nodes_->dependencies.dependents(slotId).empty())
+    const auto hasExternalDep = [&](NodeId target) {
+      for (NodeId dep : nodes_->dependencies.dependents(target))
+        if (!nodes_->ops.isUnder(dep, slotId))
+          return true;
+      return false;
+    };
+    if (hasExternalDep(slotId))
       return false;
     if (!nodes_->ops.retireObject(slotId))
       return false;
+    for (NodeId child : nodes_->ops.collectTree(slotId)) {
+      if (hasExternalDep(child))
+        return false;
+      if (!nodes_->ops.retireObject(child))
+        return false;
+    }
   }
 
   for (NodeId nodeId = 0; nodeId < nodes_->registry.size(); ++nodeId) {

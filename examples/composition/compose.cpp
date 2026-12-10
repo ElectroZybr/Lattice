@@ -17,9 +17,9 @@ void composeRun(NodeBuild& run, double dt) {
 
     auto storage = run.emplace<Example::ParticleStorage>("particles");
     auto integrator = run.emplace<Example::Integrator>(
-        "integrator", storage, device.ref(), field.ref(), dt);
+        "integrator", storage, device, field, dt);
     auto sampler = run.emplace<Example::Sampler>(
-        "sampler", std::string(run.name()), run.require<Example::ParticleStorage>("particles"), metrics.ref());
+        "sampler", std::string(run.name()), run.require<Example::ParticleStorage>("particles"), metrics);
     auto simulation = run.emplace<Example::Simulation>("simulation", integrator, sampler);
 
     integrator.param("dt", &Example::Integrator::dt);
@@ -41,6 +41,11 @@ extern "C" void compose(NodeBuild root) {
     fast.focus<Example::ComputeDevice>(gpu.ref());
     composeRun(fast, 0.125);
 
-    // A snapshot from the whole subtree, plus an optional dependency.
-    root.emplace<Example::Dashboard>("dashboard", root.collect<Example::Sampler>(), root.find<Example::Logger>("logger"));
+    // An optional dependency at build time; dynamic sampler set is wired in configure().
+    root.emplace<Example::Dashboard>("dashboard", root.find<Example::Logger>("logger"));
+}
+
+extern "C" void configure(NodeConfigure root) {
+    if (auto* dashboard = root.find<Example::Dashboard>("dashboard"))
+        dashboard->setSources(root.collect<Example::Sampler>());
 }

@@ -219,6 +219,22 @@ public:
     return nodeSystem_->exports.unitSymbol(nodeSystem_->exports.unit(id));
   }
 
+  uint16_t unitCount() const noexcept {
+    return nodeSystem_->exports.unitCount();
+  }
+
+  uint16_t internUnit(std::string_view symbol) const {
+    return nodeSystem_->exports.internUnit(symbol);
+  }
+
+  void setUnit(Lattice::ExportId id, uint16_t unitId) const {
+    nodeSystem_->exports.setUnit(id, unitId);
+  }
+
+  void setUnit(Lattice::ExportId id, std::string_view symbol) const {
+    nodeSystem_->exports.setUnit(id, symbol);
+  }
+
   bool locked(Lattice::ExportId id) const noexcept {
     return nodeSystem_->exports.locked(id);
   }
@@ -305,6 +321,38 @@ public:
   /// Exports owned by one node; for listing a subtree's params and actions.
   std::vector<Lattice::ExportId> owned(Lattice::NodeId node) const {
     return nodeSystem_->exports.owned(node);
+  }
+
+  Lattice::ExportId find(Lattice::NodeId owner, std::string_view name) const {
+    return nodeSystem_->exports.find(owner, name);
+  }
+
+  Lattice::NodeId owner(Lattice::ExportId id) const {
+    const Lattice::Export *entry = nodeSystem_->exports.get(id);
+    return entry ? entry->owner : Lattice::InvalidNodeId;
+  }
+
+  Lattice::ExportId size() const noexcept {
+    return nodeSystem_->exports.size();
+  }
+
+  uint64_t observeParameters(
+      std::function<void(Lattice::ExportId, Lattice::ParamChange)> callback)
+      const {
+    return nodeSystem_->exports.observeParameters(std::move(callback));
+  }
+
+  void unobserveParameters(uint64_t token) const {
+    nodeSystem_->exports.unobserveParameters(token);
+  }
+
+  void invoke(Lattice::ExportId id, Lattice::ActionContext &context,
+              std::span<const Lattice::Value> arguments = {}) const {
+    nodeSystem_->exports.invoke(id, context, arguments);
+  }
+
+  void markChanged(Lattice::ExportId id) const {
+    nodeSystem_->exports.markChanged(id);
   }
 
   std::optional<Lattice::ExportKind> kind(Lattice::ExportId id) const {
@@ -427,14 +475,21 @@ public:
         const size_t end = name.find('/', begin);
         const std::string_view segment = name.substr(begin, end - begin);
         const auto children = nodeSystem_->registry.children(node);
-        const auto child =
-            std::ranges::find_if(children, [&](Lattice::NodeId id) {
-              return nodeSystem_->registry.require(id).name == segment ||
-                     pathSegment(id) == segment;
-            });
-        if (child == children.end())
+        std::vector<Lattice::NodeId> matches;
+        for (const Lattice::NodeId id : children) {
+          if (nodeSystem_->registry.require(id).name == segment ||
+              pathSegment(id) == segment)
+            matches.push_back(id);
+        }
+        if (matches.empty())
           return Lattice::InvalidExportId;
-        node = *child;
+        if (matches.size() > 1) {
+          const std::string_view suffix = name.substr(end);
+          for (const Lattice::NodeId id : matches)
+            candidates.push_back(path(id) + std::string(suffix));
+          return Lattice::InvalidExportId;
+        }
+        node = matches.front();
         begin = end + 1;
       }
       return nodeSystem_->exports.find(node, name.substr(last + 1));
@@ -543,55 +598,6 @@ private:
     return id == Lattice::InvalidExportId ? Lattice::ResolvedExport{}
                                           : nodeSystem_->exports.resolve(id);
   }
-};
-
-template <class T> class MountBuild {
-  Lattice::NodeSystem *nodeSystem_ = nullptr;
-  Lattice::NodeId owner_ = Lattice::InvalidNodeId;
-  Lattice::NodeId target_ = Lattice::InvalidNodeId;
-  uint64_t ownerGeneration_ = 0;
-  uint64_t targetGeneration_ = 0;
-
-public:
-  MountBuild(Lattice::NodeSystem &nodeSystem, Lattice::NodeId owner,
-             Lattice::NodeId target)
-      : nodeSystem_(&nodeSystem), owner_(owner), target_(target),
-        ownerGeneration_(nodeSystem.registry.generation(owner)),
-        targetGeneration_(nodeSystem.registry.generation(target)) {}
-
-  MountBuild(const MountBuild &) = delete;
-  MountBuild &operator=(const MountBuild &) = delete;
-
-  MountBuild(MountBuild &&other) noexcept
-      : nodeSystem_(std::exchange(other.nodeSystem_, nullptr)),
-        owner_(std::exchange(other.owner_, Lattice::InvalidNodeId)),
-        target_(std::exchange(other.target_, Lattice::InvalidNodeId)),
-        ownerGeneration_(other.ownerGeneration_),
-        targetGeneration_(other.targetGeneration_) {}
-  MountBuild &operator=(MountBuild &&) = delete;
-
-  Ref<T> ref() const {
-    check();
-    return Lattice::detail::reference<T>(*nodeSystem_, target_);
-  }
-
-private:
-  void check() const {
-    if (!nodeSystem_)
-      throw Lattice::Exception<MountBuild>("Mount builder was moved from");
-    const auto *owner = nodeSystem_->registry.get(owner_);
-    const auto *target = nodeSystem_->registry.get(target_);
-    if (!owner || !target || owner->state != Lattice::NodeState::Active ||
-        target->state != Lattice::NodeState::Active ||
-        nodeSystem_->registry.generation(owner_) != ownerGeneration_ ||
-        nodeSystem_->registry.generation(target_) != targetGeneration_)
-      throw Lattice::Exception<MountBuild>(
-          "Mount builder has expired or is retiring");
-  }
-
-public:
-  Lattice::NodeId owner() const noexcept { return owner_; }
-  Lattice::NodeId target() const noexcept { return target_; }
 };
 
 class NodeBuild {
@@ -732,30 +738,6 @@ public:
         "No owner providing '{}' above node #{}", Lattice::typeKey<T>(), id_);
   }
 
-  template <class T> Lattice::Selection<T> children() const {
-    check();
-    std::vector<Ref<T>> result;
-    const auto type = nodeSystem_.blueprints.find<T>();
-    if (type != Lattice::InvalidBlueprintId)
-      for (auto child : nodeSystem_.registry.children(id_))
-        if (auto *object =
-                static_cast<T *>(nodeSystem_.query.resolve(child, type)))
-          result.push_back(Lattice::detail::reference<T>(nodeSystem_, child));
-    return Lattice::Selection<T>{std::move(result)};
-  }
-
-  template <class T> Lattice::Selection<T> collect() const {
-    check();
-    std::vector<Ref<T>> result;
-    const auto type = nodeSystem_.blueprints.find<T>();
-    if (type != Lattice::InvalidBlueprintId)
-      for (auto node : nodeSystem_.query.collect(id_, type))
-        if (auto *object =
-                static_cast<T *>(nodeSystem_.query.resolve(node, type)))
-          result.push_back(Lattice::detail::reference<T>(nodeSystem_, node));
-    return Lattice::Selection<T>{std::move(result)};
-  }
-
   /// Every child of this branch providing T — built here, by the configuration
   /// or later — is a candidate of role T in this branch's scope: focus points
   /// below choose among them, other branches do not see them.
@@ -773,6 +755,19 @@ public:
         nodeSystem_.context.addCandidate(scope, role, child);
     }
     nodeSystem_.choices.offer(scope, role);
+  }
+
+  /// Borrow Context candidates (and fallback target) for role T from another
+  /// branch's node `source`, so focus points in this branch can select among
+  /// `source`'s candidates without moving into its subtree.
+  template <class T, class U>
+  void candidatesFrom(const Ref<U> &source,
+                      std::string_view role = Lattice::typeKey<T>()) {
+    check();
+    Lattice::detail::resolveHandle(source, nodeSystem_);
+    const auto scope = nodeSystem_.context.createScope(id_);
+    const auto roleId = nodeSystem_.context.role(role);
+    nodeSystem_.context.borrow(scope, roleId, source.id());
   }
 
   template <class T, class... APIs, class... Args>
@@ -819,6 +814,18 @@ public:
                      nodeSystem_.blueprints, node};
   }
 
+  /// Manage 0..N dynamic children providing API within this branch.
+  template <typename API> Collection<API> collection() {
+    check();
+    const auto api = Lattice::detail::ensureObject<API>(nodeSystem_.blueprints);
+    return Collection<API>{nodeSystem_, id_, api};
+  }
+
+  /// Create a child folder `name` and return a Collection<API> over it.
+  template <typename API> Collection<API> addCollection(std::string_view name) {
+    return branch(name).template collection<API>();
+  }
+
   /**
    * @brief Obtain the contextual role owned by this branch.
    * @param role Defaults to the registered API type key.
@@ -851,7 +858,7 @@ public:
     nodeSystem_.choices.declare(scope, role);
   }
 
-  template <class T> MountBuild<T> mount() {
+  template <class T> Ref<T> mount() {
     check();
     const auto api = nodeSystem_.blueprints.id<T>();
     if (const auto role = nodeSystem_.context.findRole(Lattice::typeKey<T>());
@@ -863,7 +870,7 @@ public:
     const auto target = nodeSystem_.query.shared(id_, api);
     nodeSystem_.choices.fill(target);
     nodeSystem_.dependencies.retain(id_, target);
-    return MountBuild<T>{nodeSystem_, id_, target};
+    return Lattice::detail::reference<T>(nodeSystem_, target);
   }
 
   template <typename T>
@@ -872,6 +879,88 @@ public:
     const auto id = nodeSystem_.exports.param(id_, name, value);
     registerLocalExport(name);
     return {nodeSystem_.exports, id};
+  }
+
+  /// A read-only derived param on this node from a callable `() -> ValueT`;
+  /// locked by default.
+  template <class Getter>
+    requires(std::is_invocable_v<std::decay_t<Getter> &>)
+  auto param(std::string_view name, Getter &&getter) {
+    using Get = std::decay_t<Getter>;
+    using ValueT = std::remove_cvref_t<std::invoke_result_t<Get &>>;
+    check();
+    const auto id = nodeSystem_.exports.accessor<ValueT>(
+        id_, name,
+        [get = Get(std::forward<Getter>(getter))]() mutable -> ValueT {
+          return std::invoke(get);
+        },
+        [paramName =
+             std::string(name)](const ValueT &) -> Lattice::ParamResult {
+          return Lattice::reject(Lattice::ParamError::Invalid,
+                                 std::format("'{}' is read-only", paramName));
+        },
+        {}, true);
+    nodeSystem_.exports.lock(id, true);
+    registerLocalExport(name);
+    return Lattice::ParamBuild<ValueT>{nodeSystem_.exports, id};
+  }
+
+  /// A derived param on this node with getter and setter `(const ValueT&) ->
+  /// ParamResult`.
+  template <class Getter, class Setter>
+    requires(std::is_invocable_v<std::decay_t<Getter> &>)
+  auto param(std::string_view name, Getter &&getter, Setter &&setter) {
+    using Get = std::decay_t<Getter>;
+    using Set = std::decay_t<Setter>;
+    using ValueT = std::remove_cvref_t<std::invoke_result_t<Get &>>;
+    static_assert(
+        std::is_invocable_r_v<Lattice::ParamResult, Set &, const ValueT &>,
+        "A node param setter must accept (const ValueT&) and return "
+        "ParamResult");
+    check();
+    const auto id = nodeSystem_.exports.accessor<ValueT>(
+        id_, name,
+        [get = Get(std::forward<Getter>(getter))]() mutable -> ValueT {
+          return std::invoke(get);
+        },
+        [set = Set(std::forward<Setter>(setter))](const ValueT &value) mutable
+            -> Lattice::ParamResult { return std::invoke(set, value); },
+        {}, true);
+    registerLocalExport(name);
+    return Lattice::ParamBuild<ValueT>{nodeSystem_.exports, id};
+  }
+
+  /// A derived param on this node with getter, setter, and options `() ->
+  /// std::vector<ValueT>`.
+  template <class Getter, class Setter, class Options>
+    requires(std::is_invocable_v<std::decay_t<Getter> &>)
+  auto param(std::string_view name, Getter &&getter, Setter &&setter,
+             Options &&options) {
+    using Get = std::decay_t<Getter>;
+    using Set = std::decay_t<Setter>;
+    using Opt = std::decay_t<Options>;
+    using ValueT = std::remove_cvref_t<std::invoke_result_t<Get &>>;
+    static_assert(
+        std::is_invocable_r_v<Lattice::ParamResult, Set &, const ValueT &>,
+        "A node param setter must accept (const ValueT&) and return "
+        "ParamResult");
+    static_assert(
+        std::is_invocable_r_v<std::vector<ValueT>, Opt &>,
+        "A node param options callback must return std::vector<ValueT>");
+    check();
+    const auto id = nodeSystem_.exports.accessor<ValueT>(
+        id_, name,
+        [get = Get(std::forward<Getter>(getter))]() mutable -> ValueT {
+          return std::invoke(get);
+        },
+        [set = Set(std::forward<Setter>(setter))](const ValueT &value) mutable
+            -> Lattice::ParamResult { return std::invoke(set, value); },
+        [opt = Opt(std::forward<Options>(options))]() mutable {
+          return std::invoke(opt);
+        },
+        true);
+    registerLocalExport(name);
+    return Lattice::ParamBuild<ValueT>{nodeSystem_.exports, id};
   }
 
   template <typename T>
@@ -1012,6 +1101,12 @@ public:
 
   Lattice::NodeId id() const noexcept { return id_; }
 
+  std::string_view name() const {
+    return nodeSystem_->registry.require(id_).name;
+  }
+
+  std::string path() const { return nodeSystem_->ops.stringPath(id_); }
+
   template <class T> using Entry = ConfiguredNode<T>;
 
   /// Own object of this node (the branch object or a slot implementation).
@@ -1046,6 +1141,28 @@ public:
     return result;
   }
 
+  /// Visible Context candidates for role T from this node (without pinning a
+  /// single candidate).
+  template <class T>
+  std::vector<T *>
+  candidates(std::string_view role = Lattice::typeKey<T>()) const {
+    return objects(candidateNodes<T>(role));
+  }
+
+  template <class T>
+  std::vector<Entry<T>>
+  candidateNodes(std::string_view role = Lattice::typeKey<T>()) const {
+    std::vector<Entry<T>> result;
+    const auto roleId = nodeSystem_->context.role(role);
+    nodeSystem_->ops.observeRole(observer_, roleId);
+    const auto resolution = nodeSystem_->context.resolveInfo(
+        nodeSystem_->context.nearestScope(id_), roleId);
+    for (const Lattice::NodeId candidate : resolution.candidates)
+      if (T *found = observed<T>(candidate))
+        result.push_back({found, at(candidate)});
+    return result;
+  }
+
   /// Environment lookup by name, as in composition; nullptr when absent.
   template <class T>
   T *find(std::string_view instance = Lattice::DefaultInstanceName) const {
@@ -1072,10 +1189,14 @@ public:
     nodeSystem_->ops.observeRole(observer_, roleId);
     const auto resolution = nodeSystem_->context.use(
         nodeSystem_->context.nearestScope(id_), roleId);
-    if (resolution.state == Lattice::ContextResolutionState::Ambiguous)
+    if (resolution.state == Lattice::ContextResolutionState::Ambiguous) {
+      std::string list;
+      for (const Lattice::NodeId candidate : resolution.candidates)
+        list += "\n- " + nodeSystem_->ops.stringPath(candidate);
       throw Lattice::Exception<NodeConfigure>(
-          "Context role '{}' is ambiguous ({} candidates)", role,
-          resolution.candidates.size());
+          "Context role '{}' is ambiguous ({} candidates); choose one of:{}",
+          role, resolution.candidates.size(), list);
+    }
     if (resolution.state == Lattice::ContextResolutionState::Missing)
       return nullptr;
     return observed<T>(resolution.target);
@@ -1089,10 +1210,14 @@ public:
     nodeSystem_->ops.observeRole(observer_, roleId);
     const auto resolution = nodeSystem_->context.use(
         nodeSystem_->context.nearestScope(id_), roleId);
-    if (resolution.state == Lattice::ContextResolutionState::Ambiguous)
+    if (resolution.state == Lattice::ContextResolutionState::Ambiguous) {
+      std::string list;
+      for (const Lattice::NodeId candidate : resolution.candidates)
+        list += "\n- " + nodeSystem_->ops.stringPath(candidate);
       throw Lattice::Exception<NodeConfigure>(
-          "Context role '{}' is ambiguous ({} candidates)", role,
-          resolution.candidates.size());
+          "Context role '{}' is ambiguous ({} candidates); choose one of:{}",
+          role, resolution.candidates.size(), list);
+    }
     if (resolution.state == Lattice::ContextResolutionState::Missing ||
         !object<T>(resolution.target))
       return Lattice::InvalidNodeId;
@@ -1326,6 +1451,174 @@ template <class T> void Focus<T>::reset() {
   runtime_->context.reset(scope_, role_);
 }
 
+template <class T>
+Collection<T>::Collection(NodeSystem &runtime, NodeId owner, BlueprintId api)
+    : runtime_(&runtime), owner_(owner),
+      ownerGeneration_(runtime.registry.generation(owner)), api_(api) {}
+
+template <class T> bool Collection<T>::valid() const noexcept {
+  if (!runtime_ || owner_ == InvalidNodeId)
+    return false;
+  const auto *node = runtime_->registry.get(owner_);
+  return node && node->state == NodeState::Active &&
+         runtime_->registry.generation(owner_) == ownerGeneration_;
+}
+
+template <class T>
+std::vector<std::string> Collection<T>::implementations() const {
+  if (!valid())
+    throw Exception<Collection>("Collection has expired or is retiring");
+  const auto all = runtime_->blueprints.implementations(api_);
+  std::vector<std::string> result;
+  result.reserve(all.size());
+  for (const BlueprintId id : all) {
+    const auto &bp = runtime_->blueprints.require(id);
+    const auto shortName = bp.shortName();
+    const auto same = std::ranges::count_if(all, [&](BlueprintId other) {
+      return runtime_->blueprints.require(other).shortName() == shortName;
+    });
+    result.push_back(same == 1 ? shortName : bp.name);
+  }
+  return result;
+}
+
+template <class T>
+NodeId Collection<T>::add(std::string_view name,
+                          std::string_view implementation) const {
+  if (!valid())
+    throw Exception<Collection>("Collection has expired or is retiring");
+  auto candidates = runtime_->blueprints.implementations(api_);
+  const bool selfComposable = runtime_->blueprints.require(api_).meta.compose;
+  BlueprintId chosen = InvalidBlueprintId;
+  if (implementation.empty()) {
+    if (candidates.size() == 1) {
+      chosen = candidates.front();
+    } else if (candidates.empty() && selfComposable) {
+      chosen = api_;
+    } else if (candidates.empty()) {
+      throw Exception<Collection>("Collection of '{}' has no implementations",
+                                  runtime_->blueprints.require(api_).name);
+    } else {
+      std::string list;
+      for (const auto &label : implementations())
+        list += (list.empty() ? "" : ", ") + label;
+      throw Exception<Collection>(
+          "Collection of '{}' has multiple implementations; choose one of: {}",
+          runtime_->blueprints.require(api_).name, list);
+    }
+  } else {
+    if (selfComposable &&
+        std::ranges::find(candidates, api_) == candidates.end())
+      candidates.push_back(api_);
+    std::vector<BlueprintId> matches;
+    for (const BlueprintId id : candidates) {
+      const auto &bp = runtime_->blueprints.require(id);
+      if (bp.name == implementation || bp.shortName() == implementation)
+        matches.push_back(id);
+    }
+    if (matches.empty()) {
+      std::string list;
+      for (const auto &label : implementations())
+        list += (list.empty() ? "" : ", ") + label;
+      throw Exception<Collection>(
+          "'{}' is no implementation of '{}'; available: {}", implementation,
+          runtime_->blueprints.require(api_).name, list);
+    }
+    if (matches.size() > 1) {
+      std::string list;
+      for (const BlueprintId id : matches)
+        list +=
+            (list.empty() ? "" : ", ") + runtime_->blueprints.require(id).name;
+      throw Exception<Collection>(
+          "Implementation '{}' of '{}' is ambiguous: {}", implementation,
+          runtime_->blueprints.require(api_).name, list);
+    }
+    chosen = matches.front();
+  }
+  return runtime_->builder.add(owner_, chosen, name);
+}
+
+template <class T> bool Collection<T>::remove(std::string_view name) const {
+  if (!valid())
+    throw Exception<Collection>("Collection has expired or is retiring");
+  std::vector<NodeId> matches;
+  for (const NodeId child : runtime_->registry.children(owner_)) {
+    const auto &node = runtime_->registry.require(child);
+    if (node.state == NodeState::Active && node.name == name &&
+        runtime_->query.provides(child, api_))
+      matches.push_back(child);
+  }
+  if (matches.empty())
+    return false;
+  if (matches.size() > 1) {
+    std::string list;
+    for (const NodeId id : matches)
+      list += (list.empty() ? "" : ", ") + runtime_->ops.stringPath(id);
+    throw Exception<Collection>("Child '{}' in '{}' is ambiguous: {}", name,
+                                runtime_->ops.stringPath(owner_), list);
+  }
+  runtime_->builder.del(owner_, matches.front());
+  return true;
+}
+
+template <class T> bool Collection<T>::remove(NodeId child) const {
+  if (!valid())
+    throw Exception<Collection>("Collection has expired or is retiring");
+  const auto *node = runtime_->registry.get(child);
+  if (!node || node->state != NodeState::Active || node->parent != owner_ ||
+      !runtime_->query.provides(child, api_))
+    return false;
+  runtime_->builder.del(owner_, child);
+  return true;
+}
+
+template <class T> bool Collection<T>::contains(std::string_view name) const {
+  if (!valid())
+    return false;
+  for (const NodeId child : runtime_->registry.children(owner_)) {
+    const auto &node = runtime_->registry.require(child);
+    if (node.state == NodeState::Active && node.name == name &&
+        runtime_->query.provides(child, api_))
+      return true;
+  }
+  return false;
+}
+
+template <class T> std::vector<std::string> Collection<T>::names() const {
+  if (!valid())
+    return {};
+  std::vector<std::string> result;
+  for (const NodeId child : runtime_->registry.children(owner_)) {
+    const auto &node = runtime_->registry.require(child);
+    if (node.state == NodeState::Active &&
+        runtime_->query.provides(child, api_))
+      result.push_back(node.name);
+  }
+  return result;
+}
+
+template <class T> Ref<T> Collection<T>::find(std::string_view name) const {
+  if (!valid())
+    return {};
+  std::vector<NodeId> matches;
+  for (const NodeId child : runtime_->registry.children(owner_)) {
+    const auto &node = runtime_->registry.require(child);
+    if (node.state == NodeState::Active && node.name == name &&
+        runtime_->query.resolve(child, api_))
+      matches.push_back(child);
+  }
+  if (matches.empty())
+    return {};
+  if (matches.size() > 1) {
+    std::string list;
+    for (const NodeId id : matches)
+      list += (list.empty() ? "" : ", ") + runtime_->ops.stringPath(id);
+    throw Exception<Collection>("Child '{}' in '{}' is ambiguous: {}", name,
+                                runtime_->ops.stringPath(owner_), list);
+  }
+  return detail::reference<T>(*runtime_, matches.front());
+}
+
 template <class T> Ref<T> ObjectBuild<T>::ref() const {
   if (!this->runtime())
     throw Exception<ObjectBuild>("Object builder was moved from");
@@ -1402,6 +1695,136 @@ ParamBuild<Field> ObjectBuild<T>::param(std::string_view name,
     return std::invoke(apply, *object, value);
   });
   return build;
+}
+
+template <class T>
+template <class Result, class Owner>
+ParamBuild<std::remove_cvref_t<Result>>
+ObjectBuild<T>::param(std::string_view name, Result (Owner::*getter)() const) {
+  using ValueT = std::remove_cvref_t<Result>;
+  auto object = ref();
+  T *ptr = object.get();
+  return ::NodeBuild{object.id(), *object.runtime()}.param(
+      name, [ptr, getter]() -> ValueT { return std::invoke(getter, *ptr); });
+}
+
+template <class T>
+template <class Result, class Owner, class Setter>
+ParamBuild<std::remove_cvref_t<Result>>
+ObjectBuild<T>::param(std::string_view name, Result (Owner::*getter)() const,
+                      Setter &&setter) {
+  using ValueT = std::remove_cvref_t<Result>;
+  using Apply = std::decay_t<Setter>;
+  static_assert(
+      std::is_invocable_r_v<ParamResult, Apply &, T &, const ValueT &>,
+      "A param setter takes (T&, const Value&) and returns ParamResult");
+  auto object = ref();
+  T *ptr = object.get();
+  return ::NodeBuild{object.id(), *object.runtime()}.param(
+      name, [ptr, getter]() -> ValueT { return std::invoke(getter, *ptr); },
+      [ptr, apply = Apply(std::forward<Setter>(setter))](
+          const ValueT &value) mutable -> ParamResult {
+        return std::invoke(apply, *ptr, value);
+      });
+}
+
+template <class T>
+template <class Result, class Owner, class Setter, class Options>
+ParamBuild<std::remove_cvref_t<Result>>
+ObjectBuild<T>::param(std::string_view name, Result (Owner::*getter)() const,
+                      Setter &&setter, Options &&options) {
+  using ValueT = std::remove_cvref_t<Result>;
+  using Apply = std::decay_t<Setter>;
+  using Opt = std::decay_t<Options>;
+  static_assert(
+      std::is_invocable_r_v<ParamResult, Apply &, T &, const ValueT &>,
+      "A param setter takes (T&, const Value&) and returns ParamResult");
+  static_assert(std::is_invocable_r_v<std::vector<ValueT>, Opt &, const T &>,
+                "A param options callback takes (const T&) and returns "
+                "std::vector<Value>");
+  auto object = ref();
+  T *ptr = object.get();
+  return ::NodeBuild{object.id(), *object.runtime()}.param(
+      name, [ptr, getter]() -> ValueT { return std::invoke(getter, *ptr); },
+      [ptr, apply = Apply(std::forward<Setter>(setter))](
+          const ValueT &value) mutable -> ParamResult {
+        return std::invoke(apply, *ptr, value);
+      },
+      [ptr, opt = Opt(std::forward<Options>(options))]() mutable {
+        return std::invoke(opt, static_cast<const T &>(*ptr));
+      });
+}
+
+template <class T>
+template <class Getter>
+  requires(!std::is_member_pointer_v<std::decay_t<Getter>> &&
+           std::is_invocable_v<std::decay_t<Getter> &, const T &>)
+auto ObjectBuild<T>::param(std::string_view name, Getter &&getter) {
+  using Get = std::decay_t<Getter>;
+  using ValueT = std::remove_cvref_t<std::invoke_result_t<Get &, const T &>>;
+  auto object = ref();
+  T *ptr = object.get();
+  return ::NodeBuild{object.id(), *object.runtime()}.param(
+      name, [ptr, get = Get(std::forward<Getter>(getter))]() mutable -> ValueT {
+        return std::invoke(get, static_cast<const T &>(*ptr));
+      });
+}
+
+template <class T>
+template <class Getter, class Setter>
+  requires(!std::is_member_pointer_v<std::decay_t<Getter>> &&
+           std::is_invocable_v<std::decay_t<Getter> &, const T &>)
+auto ObjectBuild<T>::param(std::string_view name, Getter &&getter,
+                           Setter &&setter) {
+  using Get = std::decay_t<Getter>;
+  using Apply = std::decay_t<Setter>;
+  using ValueT = std::remove_cvref_t<std::invoke_result_t<Get &, const T &>>;
+  static_assert(
+      std::is_invocable_r_v<ParamResult, Apply &, T &, const ValueT &>,
+      "A param setter takes (T&, const Value&) and returns ParamResult");
+  auto object = ref();
+  T *ptr = object.get();
+  return ::NodeBuild{object.id(), *object.runtime()}.param(
+      name,
+      [ptr, get = Get(std::forward<Getter>(getter))]() mutable -> ValueT {
+        return std::invoke(get, static_cast<const T &>(*ptr));
+      },
+      [ptr, apply = Apply(std::forward<Setter>(setter))](
+          const ValueT &value) mutable -> ParamResult {
+        return std::invoke(apply, *ptr, value);
+      });
+}
+
+template <class T>
+template <class Getter, class Setter, class Options>
+  requires(!std::is_member_pointer_v<std::decay_t<Getter>> &&
+           std::is_invocable_v<std::decay_t<Getter> &, const T &>)
+auto ObjectBuild<T>::param(std::string_view name, Getter &&getter,
+                           Setter &&setter, Options &&options) {
+  using Get = std::decay_t<Getter>;
+  using Apply = std::decay_t<Setter>;
+  using Opt = std::decay_t<Options>;
+  using ValueT = std::remove_cvref_t<std::invoke_result_t<Get &, const T &>>;
+  static_assert(
+      std::is_invocable_r_v<ParamResult, Apply &, T &, const ValueT &>,
+      "A param setter takes (T&, const Value&) and returns ParamResult");
+  static_assert(std::is_invocable_r_v<std::vector<ValueT>, Opt &, const T &>,
+                "A param options callback takes (const T&) and returns "
+                "std::vector<Value>");
+  auto object = ref();
+  T *ptr = object.get();
+  return ::NodeBuild{object.id(), *object.runtime()}.param(
+      name,
+      [ptr, get = Get(std::forward<Getter>(getter))]() mutable -> ValueT {
+        return std::invoke(get, static_cast<const T &>(*ptr));
+      },
+      [ptr, apply = Apply(std::forward<Setter>(setter))](
+          const ValueT &value) mutable -> ParamResult {
+        return std::invoke(apply, *ptr, value);
+      },
+      [ptr, opt = Opt(std::forward<Options>(options))]() mutable {
+        return std::invoke(opt, static_cast<const T &>(*ptr));
+      });
 }
 
 template <class T>

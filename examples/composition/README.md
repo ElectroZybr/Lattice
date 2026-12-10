@@ -25,7 +25,7 @@ Devices: slow=cpu, fast=gpu; shared field and metrics
 Slow position: 2.62500
 Fast position: 1.15625
 Focus changed to cpu; existing fast still uses gpu
-Dashboard snapshot retired with slow branch
+Dashboard reconfigured after slow branch removal
 Fast after removing slow: 2.65625
 Submissions cpu/gpu: 4/5; samples: 9
 ```
@@ -80,7 +80,7 @@ auto device = run.mount<ComputeDevice>();
 auto field = run.mount<ForceField>();
 
 auto integrator = run.emplace<Integrator>(
-    "integrator", storage, device.ref(), field.ref(), dt);
+    "integrator", storage, device, field, dt);
 ```
 
 `emplace` принимает handles, сохраняет зависимости нового узла и передаёт
@@ -105,7 +105,11 @@ Handles проверяются при внедрении: runtime, иденти�
 
 ```cpp
 run.emplace<NeedsDevice>("render", root.require<Device>("device"));
-run.emplace<Dashboard>("dashboard", root.collect<Sampler>(), root.find<Logger>("logger"));
+root.emplace<Dashboard>("dashboard", root.find<Logger>("logger"));
+
+// Динамический набор собирается в configure(NodeConfigure root):
+if (auto* dashboard = root.find<Dashboard>("dashboard"))
+    dashboard->setSources(root.collect<Sampler>());
 ```
 
 | Аргумент | Результат для обычного конструктора |
@@ -113,21 +117,18 @@ run.emplace<Dashboard>("dashboard", root.collect<Sampler>(), root.find<Logger>("
 | Handle уже созданного объекта | `T&` |
 | `branch.require<T>(name)` | Обязательный `T&` |
 | `branch.find<T>(name)` | Необязательный `T*`, включая `nullptr` |
-| `branch.children<T>()` | `std::vector<T*>` непосредственных детей |
-| `branch.collect<T>()` | `std::vector<T*>` из поддерева |
-| `branch.mount<T>().ref()` | `T&` выбранного shared-объекта |
+| `branch.mount<T>()` | `T&` выбранного shared-объекта (`Ref<T>`) |
 
 `require`/`find` используют обычный семантический поиск Lattice: начиная с детей
 текущей ветки и далее в родительских областях. Имя экземпляра учитывается; без
-аргумента используется имя по умолчанию. `collect` следует семантике поддерева,
+аргумента используется имя по умолчанию. `collect` в `configure` следует семантике поддерева,
 включая сам узел, если на нём находится подходящий объект.
 
 Запросы читают уже созданные доступные объекты и не создают зависимости. Связи записываются у потребителя при передаче результата
 в `emplace`, а не у ветки, через которую выполнялся поиск.
 
-`find` и коллекции — снимки. Появление нового объекта не обновляет существующий
-`T*` или `std::vector<T*>`. Каждая непустая ссылка из снимка становится отдельной
-зависимостью потребителя. Отсутствующий optional и пустая коллекция связей не создают.
+`find` в `NodeBuild` — снимок. Появление нового объекта не обновляет существующий
+`T*`. Отсутствующий optional связей не создаёт.
 Отсутствующая обязательная зависимость и неоднозначность приводят к ошибке.
 
 ## Предоставляемые API
@@ -137,7 +138,6 @@ run.emplace<Dashboard>("dashboard", root.collect<Sampler>(), root.find<Logger>("
 ```cpp
 root.emplace<MeshRenderer, Renderer>("mesh", mesh);
 root.emplace<TextRenderer, Renderer>("text", font);
-run.emplace<RenderSystem>("render", root.collect<Renderer>());
 ```
 
 API регистрируются автоматически, а приведения генерируются из публичных
@@ -148,9 +148,9 @@ API регистрируются автоматически, а приведен
 ## Shared-ресурсы и граф
 
 `emplaceShared` публикует объект как контекстного кандидата. `mount` выбирает
-существующего кандидата и сохраняет зависимость ветки от поставщика. Один кандидат
+существующего кандидата, сохраняет зависимость ветки от поставщика и возвращает `Ref<T>`. Один кандидат
 разрешается автоматически; несколько без явного focus дают ошибку неоднозначности.
-Конструктор, получивший `mount.ref()`, также получает собственную связь с поставщиком.
+Конструктор, получивший возвращённый `Ref<T>`, также получает собственную связь с поставщиком.
 
 У каждой симуляции получается граф:
 
@@ -189,7 +189,7 @@ auto runtimeSimulation = simulation.ref();
 Методы действий могут иметь аргументы и быть `const`. При retirement объекта
 его экспорты снимаются до вызова lifecycle callbacks и уничтожения.
 
-`NodeBuild`, `ObjectBuild<T>` и `MountBuild<T>` нельзя копировать. Перемещение
+`NodeBuild` и `ObjectBuild<T>` нельзя копировать. Перемещение
 отзывает исходный builder; попытки использовать перемещённый, удалённый или
 retiring builder отклоняются. Builders предназначены только для локальной сборки,
 их нельзя сохранять в реализациях для последующей runtime мутации. `Ref<T>`

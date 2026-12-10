@@ -15,7 +15,7 @@ struct FocusUser {
 };
 void composeFocusedUser(NodeBuild root) {
     auto device = root.mount<FocusDevice>();
-    auto user = root.emplace<FocusUser>("user", device.ref());
+    auto user = root.emplace<FocusUser>("user", device);
     user.onRetire(&FocusUser::stop);
     user.readyToDestroy(&FocusUser::stopped);
 }
@@ -38,8 +38,8 @@ TEST(Focus_LocalChoiceInheritanceAndReset, RuntimeFixture) {
     REQUIRE(left.focus<FocusDevice>().ref().get() == cpu.get());
     right.focus<FocusDevice>(gpu.ref());
     auto nested = right.branch("nested");
-    REQUIRE(nested.mount<FocusDevice>().ref().get() == gpu.get());
-    REQUIRE(left.mount<FocusDevice>().ref().get() == cpu.get());
+    REQUIRE(nested.mount<FocusDevice>().get() == gpu.get());
+    REQUIRE(left.mount<FocusDevice>().get() == cpu.get());
     REQUIRE(role.ref().get() == cpu.get());
     right.focus<FocusDevice>().reset();
     REQUIRE(nested.focus<FocusDevice>().ref().get() == cpu.get());
@@ -87,7 +87,7 @@ TEST(Focus_ChangesFutureResolutionButNotConstructorSnapshots, RuntimeFixture) {
     REQUIRE(snapshot.get() == cpu.get());
     REQUIRE(&existing->device == cpu.get());
     REQUIRE(focus.get() == gpu.get());
-    auto next = local.emplace<FocusUser>("next", local.mount<FocusDevice>().ref());
+    auto next = local.emplace<FocusUser>("next", local.mount<FocusDevice>());
     REQUIRE(&next->device == gpu.get());
     REQUIRE(fixture.run_ctx.nodes.dependencies.retained(existing.id(), cpu.id()));
     REQUIRE(!fixture.run_ctx.nodes.dependencies.retained(existing.id(), gpu.id()));

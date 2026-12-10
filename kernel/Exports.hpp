@@ -5,6 +5,7 @@
 #include <atomic>
 #include <charconv>
 #include <cmath>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -20,10 +21,10 @@
 #include <variant>
 #include <vector>
 
-#include "lattice-tools/TreeFormatter.hpp"
 #include <Lattice/kernel/Compiler.hpp>
 #include <Lattice/kernel/Consts.hpp>
 #include <Lattice/kernel/Mutations.hpp>
+#include <Lattice/kernel/Revision.hpp>
 #include <lattice-messages/Messages.hpp>
 #include <lattice-tools/Exception.hpp>
 #include <lattice-tools/Param.hpp>
@@ -670,22 +671,33 @@ template <typename T> struct TypedParam final : ParamState {
 /// A param without a field: read, write and the choices are functions of its
 /// source.
 template <typename T> struct AccessorParam final : ParamState {
+  const Executor *executor = nullptr;
   std::function<T()> read;
   std::function<ParamResult(const T &)> write;
   std::function<std::vector<T>()> options;
 
   ParamRules rules() const override {
     ParamRules result;
-    if (options)
-      for (const auto &option : options())
+    if (options) {
+      std::vector<T> list;
+      if (executor)
+        executor->call([&] { list = options(); });
+      else
+        list = options();
+      for (const auto &option : list)
         result.choices.push_back(ParamAdapter<T>::get(option));
+    }
     result.setter = true;
     return result;
   }
 
   static Value get(const void *object) {
-    return ParamAdapter<T>::get(
-        static_cast<const AccessorParam *>(object)->read());
+    const auto &self = *static_cast<const AccessorParam *>(object);
+    if (!self.executor)
+      return ParamAdapter<T>::get(self.read());
+    Value result;
+    self.executor->call([&] { result = ParamAdapter<T>::get(self.read()); });
+    return result;
   }
 
   static ParamResult set(void *object, const Value &value) {
@@ -693,7 +705,11 @@ template <typename T> struct AccessorParam final : ParamState {
     T candidate{};
     if (auto converted = detail::convert(candidate, value); !converted)
       return converted;
-    return self.write(candidate);
+    if (!self.executor)
+      return self.write(candidate);
+    ParamResult result;
+    self.executor->call([&] { result = self.write(candidate); });
+    return result;
   }
 };
 
@@ -702,7 +718,7 @@ class Exports {
   std::vector<std::string> unitSymbols_;
   std::unordered_map<std::string, uint16_t> unitSymbolIds_;
   std::vector<Param> params_;
-  std::vector<Action> actions_;
+  std::deque<Action> actions_;
   std::unordered_map<ExportId, std::unique_ptr<ParamState>> states_;
   /// Params that ask a question: pending until a value is written.
   std::unordered_set<ExportId> awaiting_;
@@ -724,6 +740,12 @@ class Exports {
   mutable std::mutex dirtyMutex_;
   std::vector<ExportId> dirty_;
   std::vector<ExportId> flushScratch_;
+  struct WatchedParam {
+    ExportId id = InvalidExportId;
+    const Revision *revision = nullptr;
+    uint64_t seen = 0;
+  };
+  std::vector<WatchedParam> watched_;
 
   const Executor *executor(NodeId owner) const {
     const auto it = executors_.find(owner);
@@ -971,15 +993,19 @@ public:
     return id;
   }
 
-  /// A param over functions of its source; it ignores executeOn: the source
-  /// decides.
+  /// A param over functions of its source. By default it ignores executeOn
+  /// (kernel choices decide on their own); pass `useExecutor = true` to run
+  /// reads/writes on the owner's queue.
   template <typename T>
   ExportId accessor(NodeId owner, std::string_view name,
                     std::function<T()> read,
                     std::function<ParamResult(const T &)> write,
-                    std::function<std::vector<T>()> options = {}) {
+                    std::function<std::vector<T>()> options = {},
+                    bool useExecutor = false) {
     claim(owner, name);
     auto state = std::make_unique<AccessorParam<T>>();
+    if (useExecutor)
+      state->executor = executor(owner);
     state->read = std::move(read);
     state->write = std::move(write);
     state->options = std::move(options);
@@ -996,6 +1022,11 @@ public:
   /// (composition).
   template <typename T> TypedParam<T> &typedParam(ExportId id) {
     writable(id);
+    if (exports_[id].accessor)
+      throw Exception<Exports>(
+          "Rules like range/choices/maxLength are not supported on accessor "
+          "param '{}'",
+          exports_[id].name);
     if (const auto it = states_.find(id); it != states_.end())
       return static_cast<TypedParam<T> &>(*it->second);
     Param &param = params_[exports_[id].slot];
@@ -1242,6 +1273,8 @@ public:
     ParamResult result = param.set(param.object, value);
     if (!result)
       return result;
+    if (!live(id)) [[unlikely]]
+      return result;
     if (special) [[unlikely]]
       return written(id, value);
     notify(id, ParamChange::Set);
@@ -1258,13 +1291,13 @@ public:
   [[gnu::cold]] ParamResult overrideValue(ExportId id, const Value &value) {
     const Param &param = writable(id);
     ParamResult result = param.set(param.object, value);
-    if (!result)
+    if (!result || !live(id))
       return result;
     if (exports_[id].linked)
       detach(id);
     answered(id);
     notify(id, ParamChange::Override);
-    if (exports_[id].linked)
+    if (live(id) && exports_[id].linked)
       push(id, value);
     return result;
   }
@@ -1305,18 +1338,44 @@ public:
     hasDirty_.store(true, std::memory_order_release);
   }
 
-  /// Drain marked exports on the host thread, notifying observers and pushing
-  /// updated values to any followers. Fast no-op when nothing changed.
+  /// Watch a header-only Revision counter for a read-only/derived param updated
+  /// from another thread; maintain() drains changes automatically.
+  void watch(ExportId id, const Revision &revision) {
+    if (!live(id) || exports_[id].kind != ExportKind::Param)
+      throw Exception<Exports>("Cannot watch non-parameter export #{}", id);
+    const uint64_t initial = revision.read();
+    for (auto &entry : watched_) {
+      if (entry.id == id) {
+        entry.revision = &revision;
+        entry.seen = initial;
+        return;
+      }
+    }
+    watched_.push_back({id, &revision, initial});
+  }
+
+  /// Drain marked exports and watched Revisions on the host thread, notifying
+  /// observers and pushing updated values to any followers. Fast no-op when
+  /// nothing changed.
   void flushChanged() {
-    if (!hasDirty_.load(std::memory_order_acquire)) [[likely]]
+    if (watched_.empty() && !hasDirty_.load(std::memory_order_acquire))
+        [[likely]]
       return;
     std::vector<ExportId> batch;
-    {
+    if (hasDirty_.load(std::memory_order_acquire)) {
       std::lock_guard lock(dirtyMutex_);
       batch.swap(flushScratch_);
       batch.clear();
       batch.swap(dirty_);
       hasDirty_.store(false, std::memory_order_release);
+    }
+    for (auto &entry : watched_) {
+      const uint64_t current = entry.revision->read();
+      if (current != entry.seen) {
+        entry.seen = current;
+        if (std::ranges::find(batch, entry.id) == batch.end())
+          batch.push_back(entry.id);
+      }
     }
     for (const ExportId id : batch) {
       if (!live(id) || exports_[id].kind != ExportKind::Param)
@@ -1326,7 +1385,7 @@ public:
         continue;
       const Value current = value(id);
       notify(id, ParamChange::Follow);
-      if (linked)
+      if (linked && live(id))
         push(id, current);
     }
     batch.clear();
@@ -1435,7 +1494,9 @@ public:
             .invoke =
                 [](void *object, ActionContext &context,
                    std::span<const Value> arguments) {
-                  static_cast<Action *>(object)->invoke(context, arguments);
+                  auto callback = static_cast<Action *>(object)->invoke;
+                  if (callback)
+                    callback(context, arguments);
                 },
             .argumentTypes = action.argumentTypes,
             .argumentNames = action.argumentNames,
@@ -1451,6 +1512,8 @@ public:
         entry = RemovedSlot;
         --indexLive_;
       }
+    std::erase_if(watched_,
+                  [id](const WatchedParam &entry) { return entry.id == id; });
     const bool parameter = exports_[id].kind == ExportKind::Param;
     if (exports_[id].linked)
       forget(id);
@@ -1474,6 +1537,9 @@ public:
           entry = RemovedSlot;
           --indexLive_;
         }
+    std::erase_if(watched_, [this, owner](const WatchedParam &entry) {
+      return entry.id < exports_.size() && exports_[entry.id].owner == owner;
+    });
     // Exports go first (below); the executor is not used by anything after
     // that.
     struct DropExecutor {
@@ -1502,29 +1568,6 @@ public:
     for (auto &alias : aliases_)
       if (alias.owner == owner)
         alias = {};
-  }
-
-  void dump() const {
-    Lattice::TreeFormatter tree("Exports");
-
-    for (ExportId id = 0; id < exports_.size(); ++id) {
-      const auto &entry = exports_[id];
-      if (entry.owner == InvalidNodeId)
-        continue;
-
-      std::string value;
-
-      if (entry.kind == ExportKind::Param) {
-        const auto &param = params_[entry.slot];
-        value = param.get ? param.get(param.object).toString() : "<unreadable>";
-      }
-
-      const std::string_view kind =
-          entry.kind == ExportKind::Param ? "<ok>@</>" : "<wrn>λ</>";
-      tree.node(std::format("{}{}<mut2> = {}</>", kind, entry.name, value), 0);
-    }
-
-    Message::info("Exports", "\n" + tree.format().plain());
   }
 
 private:
@@ -1697,29 +1740,31 @@ private:
                       int8_t component = -1) {
     if (!live(from) || !live(to))
       return refuseLink(std::format("no export #{}", live(from) ? to : from));
-    const auto &source = exports_[from];
-    const auto &target = exports_[to];
-    if (range && source.kind != ExportKind::Param)
+    const ExportKind kind = exports_[from].kind;
+    const std::string sourceName = exports_[from].name;
+    const std::string targetName = exports_[to].name;
+    const uint32_t sourceSlot = exports_[from].slot;
+    const uint32_t targetSlot = exports_[to].slot;
+    if (range && kind != ExportKind::Param)
       return reject(ParamError::Type,
                     "range requires an active numeric parameter");
-    if (component >= 0 && source.kind != ExportKind::Param)
+    if (component >= 0 && kind != ExportKind::Param)
       return refuseLink("component link requires a parameter");
-    if (source.kind != target.kind)
+    if (kind != exports_[to].kind)
       return refuseLink(std::format("'{}' and '{}' are not of one kind",
-                                    source.name, target.name));
+                                    sourceName, targetName));
     for (ExportId at = to; at != InvalidExportId; at = targetOf(at))
       if (at == from)
-        return refuseLink(std::format("'{}' would follow itself", source.name));
+        return refuseLink(std::format("'{}' would follow itself", sourceName));
 
-    const bool record =
-        announce && recording_ && source.kind == ExportKind::Param;
+    const bool record = announce && recording_ && kind == ExportKind::Param;
     NodeId owner = InvalidNodeId;
     uint64_t ownerGen = 0;
     std::string exportName;
     ParamSnapshot before;
     Value value;
     size_t destIndex = std::variant_npos;
-    if (source.kind == ExportKind::Param) {
+    if (kind == ExportKind::Param) {
       writable(from);
       const Value rawTarget = this->value(to);
       const Value own = this->value(from);
@@ -1727,41 +1772,43 @@ private:
       std::string reason;
       if (!detail::coerceLinkValue(rawTarget, component, destIndex, value,
                                    reason))
-        return refuseLink(std::format("'{}' is {}, '{}' is {}: {}", source.name,
-                                      detail::valueKind(own), target.name,
+        return refuseLink(std::format("'{}' is {}, '{}' is {}: {}", sourceName,
+                                      detail::valueKind(own), targetName,
                                       detail::valueKind(rawTarget), reason));
       if (record) {
-        owner = source.owner;
+        owner = exports_[from].owner;
         ownerGen = ownerGeneration(owner);
-        exportName = source.name;
+        exportName = sourceName;
         before = captureSnapshot(from);
       }
-      const Param &param = params_[source.slot];
+      const Param &param = params_[sourceSlot];
       if (auto result = range ? replaceRange(from, *range, value)
                               : param.set(param.object, value);
           !result)
         return result;
-    } else if (!sameArguments(actions_[source.slot], actions_[target.slot])) {
+      if (!live(from) || !live(to))
+        return refuseLink("export removed during link");
+    } else if (!sameArguments(actions_[sourceSlot], actions_[targetSlot])) {
       return refuseLink(std::format("'{}' and '{}' take other arguments",
-                                    source.name, target.name));
+                                    sourceName, targetName));
     }
 
     detach(from);
     auto &links = links_[from];
     links.link = {
-        to, std::string(name.empty() ? std::string_view{target.name} : name),
+        to, std::string(name.empty() ? std::string_view{targetName} : name),
         component};
     links.valueIndex = destIndex;
-    if (source.kind == ExportKind::Action) // calls go to the target with no
-                                           // check on the way of other calls
+    if (kind == ExportKind::Action) // calls go to the target with no
+                                    // check on the way of other calls
       links.own = std::exchange(
-          actions_[source.slot].invoke,
+          actions_[exports_[from].slot].invoke,
           [this, to](ActionContext &context, std::span<const Value> arguments) {
             invoke(to, context, arguments);
           });
     links_[to].followers.push_back(from);
     exports_[from].linked = exports_[to].linked = true;
-    if (source.kind == ExportKind::Param) {
+    if (kind == ExportKind::Param) {
       answered(from);
       if (range)
         notify(from, ParamChange::Range);
@@ -1907,6 +1954,12 @@ template <typename T> class ParamBuild {
 
 public:
   ParamBuild(Exports &exports, ExportId id) : exports_(&exports), id_(id) {}
+  ParamBuild(const ParamBuild &) = delete;
+  ParamBuild &operator=(const ParamBuild &) = delete;
+  ParamBuild(ParamBuild &&other) noexcept
+      : exports_(std::exchange(other.exports_, nullptr)),
+        id_(std::exchange(other.id_, InvalidExportId)) {}
+  ParamBuild &operator=(ParamBuild &&) = delete;
 
   operator ExportId() const noexcept { return id_; }
   ExportId id() const noexcept { return id_; }
@@ -1970,25 +2023,35 @@ public:
     return *this;
   }
 
+  /// Watch a Revision counter updated from another thread so maintain()
+  /// notifies observers and followers on change.
+  ParamBuild &watch(const Revision &revision) {
+    exports_->watch(id_, revision);
+    return *this;
+  }
+
   /// Follow another param of the same node by default (`scene = &bg` or
   /// `x = &pos.x`) until a value of its own is written.
   ParamBuild &follows(std::string_view name) {
     const Export *self = exports_->get(id_);
+    if (!self)
+      throw Exception<ParamBuild>("Export #{} does not exist", id_);
+    const std::string selfName = self->name;
+    const NodeId owner = self->owner;
     int8_t component = -1;
-    ExportId target = exports_->find(self->owner, name);
+    ExportId target = exports_->find(owner, name);
     if (target == InvalidExportId) {
       std::string_view base = name;
       component = detail::parseComponentSuffix(base);
       if (component >= 0)
-        target = exports_->find(self->owner, base);
+        target = exports_->find(owner, base);
     }
     if (target == InvalidExportId)
       throw Exception<ParamBuild>(
-          "'{}' follows '{}', which the node does not export", self->name,
-          name);
+          "'{}' follows '{}', which the node does not export", selfName, name);
     if (auto result = exports_->follow(id_, target, name, component); !result)
-      throw Exception<ParamBuild>("'{}' cannot follow '{}': {}", self->name,
-                                  name, result.rejection().message);
+      throw Exception<ParamBuild>("'{}' cannot follow '{}': {}", selfName, name,
+                                  result.rejection().message);
     return *this;
   }
 };

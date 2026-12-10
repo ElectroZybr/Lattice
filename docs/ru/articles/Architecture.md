@@ -30,7 +30,7 @@ Lattice        дерево, владение, blueprints, Context, lifecycle, �
 - **Изменение дерева — явными шагами:** изменить Context → retire старой ветки → дождаться
   удаления в `maintain` (без блокировки) → собрать заново. Автоматической пересборки и
   транзакционной замены нет.
-- **Builders временные.** `NodeBuild`, `ObjectBuild`, `MountBuild` — move-only и действуют
+- **Builders временные.** `NodeBuild`, `ObjectBuild` — move-only и действуют
   только во время композиции; во время работы — `Ref` и `Focus`.
 - **Хранение и поиск разделены:** `NodeRegistry` хранит дерево, `NodeQuery` ищет.
 - **Контракты без runtime.** Заголовочные типы — `Value`, `Exception`, `TableAPI`,

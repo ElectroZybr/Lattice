@@ -97,17 +97,6 @@ TEST(Node_ChildInstanceLookup, RuntimeFixture) {
     REQUIRE(!branch.find<BasicTestObject>("missing").exists());
 }
 
-TEST(Node_CollectSubtree, RuntimeFixture) {
-    auto root = fixture.build(fixture.root);
-    root.emplace<BasicTestObject>("root");
-    auto branch = root.branch("branch");
-    branch.emplace<BasicTestObject>("child");
-
-    REQUIRE(root.collect<BasicTestObject>().size() == 2);
-    REQUIRE(branch.collect<BasicTestObject>().size() == 1);
-    REQUIRE(root.children<BasicTestObject>().size() == 1);
-}
-
 TEST(Node_Remove, RuntimeFixture) {
     auto& nodes = fixture.run_ctx.nodes;
     auto root = fixture.build(fixture.root);
@@ -128,7 +117,7 @@ TEST(Node_RemoveInstance, RuntimeFixture) {
 
     REQUIRE(!root.find<BasicTestObject>("first").exists());
     REQUIRE(root.find<BasicTestObject>("second").exists());
-    REQUIRE(root.collect<BasicTestObject>().size() == 1);
+    REQUIRE(NodeConfigure(fixture.root, nodes, fixture.root).collect<BasicTestObject>().size() == 1);
 }
 
 }

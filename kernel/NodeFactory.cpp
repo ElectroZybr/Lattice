@@ -8,6 +8,7 @@
 #include <Lattice/kernel/NodeViews.hpp>
 #include <format>
 #include <lattice-messages/Messages.hpp>
+#include <ranges>
 #include <string>
 
 namespace Lattice {
@@ -62,12 +63,14 @@ NodeId NodeFactory::createNode(NodeId parent, std::string_view name,
   if (kind == NodeKind::Object && parent != InvalidNodeId &&
       bp != InvalidBlueprintId)
     if (const ContextScopeId scope = nodeSystem_.context.findScope(parent);
-        scope != InvalidContextScopeId)
-      for (const auto &collected : nodeSystem_.context.scope(scope)->collected)
-        if (nodeSystem_.blueprints.isA(bp, collected.api)) {
-          nodeSystem_.context.addCandidate(scope, collected.role, id);
-          nodeSystem_.choices.offer(scope, collected.role);
+        scope != InvalidContextScopeId) {
+      const auto collected = nodeSystem_.context.scope(scope)->collected;
+      for (const auto &item : collected)
+        if (nodeSystem_.blueprints.isA(bp, item.api)) {
+          nodeSystem_.context.addCandidate(scope, item.role, id);
+          nodeSystem_.choices.offer(scope, item.role);
         }
+    }
 
   std::string label;
 
@@ -199,9 +202,9 @@ void NodeFactory::constructObject(NodeId id, BlueprintId implementation) {
                           ? std::string{}
                           : nodeSystem_.choices.relativeName(id, required.owner,
                                                              required.name);
+      nodeSystem_.exports.remove(id);
       nodeSystem_.ops.clearContents(id);
       nodeSystem_.dependencies.clearDependencies(id);
-      nodeSystem_.exports.remove(id);
       if (const auto scope = nodeSystem_.context.findScope(id);
           scope != InvalidContextScopeId)
         nodeSystem_.context.destroyScope(scope);
@@ -329,6 +332,25 @@ bool NodeFactory::choice(NodeId id, BlueprintId impl) {
     throw Exception<NodeFactory>("Blueprint '{}' is not composable",
                                  nodeSystem_.blueprints.require(impl).name);
 
+  const auto subtree = nodeSystem_.ops.collectTree(id);
+  const auto inSlotSubtree = [&](NodeId candidate) {
+    return candidate == id ||
+           std::ranges::find(subtree, candidate) != subtree.end();
+  };
+  const auto collectExternalDependents = [&]() {
+    std::vector<NodeId> result;
+    const auto addFrom = [&](NodeId target) {
+      for (NodeId dep : nodeSystem_.dependencies.dependents(target))
+        if (!inSlotSubtree(dep) &&
+            std::ranges::find(result, dep) == result.end())
+          result.push_back(dep);
+    };
+    addFrom(id);
+    for (NodeId child : subtree)
+      addFrom(child);
+    return result;
+  };
+
   // Composed slots have no object at the slot node: retire their owned subtree
   // through the normal lifecycle, keeping the slot identity/context candidate
   // alive.
@@ -337,9 +359,7 @@ bool NodeFactory::choice(NodeId id, BlueprintId impl) {
     // The implementation object is on the slot and depends on the slot's
     // children: they go together in clearContents. External consumers retire
     // first.
-    const auto dependents =
-        std::vector<NodeId>(nodeSystem_.dependencies.dependents(id).begin(),
-                            nodeSystem_.dependencies.dependents(id).end());
+    const auto dependents = collectExternalDependents();
     // An ancestor consumer would retire the slot itself; require an external
     // branch rebuild instead of silently removing the handle being replaced.
     for (auto dependent : dependents)
@@ -351,18 +371,35 @@ bool NodeFactory::choice(NodeId id, BlueprintId impl) {
     if (const auto scope = nodeSystem_.context.findScope(id);
         scope != InvalidContextScopeId)
       nodeSystem_.context.destroyScope(scope);
+    for (NodeId child : subtree | std::views::reverse) {
+      if (!nodeSystem_.registry.get(child))
+        continue;
+      nodeSystem_.context.removeTarget(child);
+      nodeSystem_.exports.remove(child);
+      nodeSystem_.choices.onNodeRemoved(child);
+    }
     for (auto dependent : dependents)
       nodeSystem_.ops.retireBranch(dependent);
-    const bool ready = nodeSystem_.ops.retireObject(id);
+    bool ready = nodeSystem_.ops.retireObject(id);
+    for (NodeId child : subtree | std::views::reverse)
+      if (nodeSystem_.registry.get(child))
+        ready = nodeSystem_.ops.retireObject(child) && ready;
     if (!dependents.empty() || !ready)
       return false;
   }
 
-  for (NodeId dependent : nodeSystem_.dependencies.dependents(id))
-    if (nodeSystem_.dependencies.retained(dependent, id))
-      throw Exception<NodeFactory>(
-          "Cannot replace slot #{} while constructor/export dependencies exist",
-          id);
+  const auto checkRetained = [&](NodeId target) {
+    for (NodeId dependent : nodeSystem_.dependencies.dependents(target))
+      if (!inSlotSubtree(dependent) &&
+          nodeSystem_.dependencies.retained(dependent, target))
+        throw Exception<NodeFactory>(
+            "Cannot replace slot #{} while constructor/export dependencies "
+            "exist",
+            id);
+  };
+  checkRetained(id);
+  for (NodeId child : subtree)
+    checkRetained(child);
 
   nodeSystem_.ops.clearContents(id);
   nodeSystem_.dependencies.clearDependencies(id);
@@ -409,24 +446,6 @@ void NodeFactory::share(NodeId id, BlueprintId api) {
   // No choice param at the root: a focus point declares one, an ambiguous use
   // asks for it.
   nodeSystem_.context.addCandidate(scope, role, id);
-}
-
-NodeId NodeFactory::binding(NodeId parent, std::string_view name) {
-  if (const NodeId existing = nodeSystem_.registry.find(name, parent);
-      existing != InvalidNodeId) {
-    const auto &node = nodeSystem_.registry.require(existing);
-
-    if (node.state == NodeState::Retiring)
-      throw Exception<NodeFactory>("Node #{} is retiring", existing);
-
-    if (node.kind == NodeKind::Binding)
-      return existing;
-
-    throw Exception<NodeFactory>("Node '{}' already exists under parent #{}",
-                                 name, parent);
-  }
-
-  return createNode(parent, name, InvalidBlueprintId, NodeKind::Binding);
 }
 
 } // namespace Lattice

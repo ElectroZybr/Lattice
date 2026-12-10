@@ -82,9 +82,10 @@ struct MaybeNumber {
     explicit MaybeNumber(Number* number) : number(number) {}
     Number* number;
 };
-struct NumberList {
-    explicit NumberList(std::vector<Number*> values) : values(std::move(values)) {}
-    std::vector<Number*> values;
+struct NeedsTwoNumbers {
+    NeedsTwoNumbers(Number& first, Number& second) : first(first), second(second) {}
+    Number& first;
+    Number& second;
 };
 struct ExportedNumber {
     explicit ExportedNumber(Number& source) : source(source) {}
@@ -103,11 +104,6 @@ TEST(Composition_QueryArgumentsAndSnapshots, RuntimeFixture) {
     auto one = root.emplace<Number>("one", 1);
     auto two = root.emplace<Number>("two", 2);
     auto nested = root.branch("nested");
-    auto three = nested.emplace<Number>("three", 3);
-    REQUIRE(root.children<Number>().size() == 2);
-    REQUIRE(root.collect<Number>().size() == 3);
-    REQUIRE(root.children<Unavailable>().empty());
-    REQUIRE(root.collect<Unavailable>().empty());
     REQUIRE(!root.find<Unavailable>());
 
     auto direct = nested.emplace<NeedsNumber>("direct", one);
@@ -124,17 +120,6 @@ TEST(Composition_QueryArgumentsAndSnapshots, RuntimeFixture) {
     REQUIRE(present->number == two.get());
     REQUIRE(nodes.dependencies.dependencies(optional.id()).empty());
     REQUIRE(nodes.dependencies.retained(present.id(), two.id()));
-
-    auto snapshot = root.collect<Number>();
-    auto four = root.emplace<Number>("four", 4);
-    auto list = root.emplace<NumberList>("snapshot", snapshot);
-    REQUIRE(list->values.size() == 3);
-    REQUIRE(nodes.dependencies.dependencies(list.id()).size() == 3);
-    REQUIRE(!nodes.dependencies.retained(list.id(), four.id()));
-    auto emptyBranch = root.branch("empty-branch");
-    auto empty = root.emplace<NumberList>("empty", emptyBranch.children<Number>());
-    REQUIRE(empty->values.empty());
-    REQUIRE(nodes.dependencies.dependencies(empty.id()).empty());
 }
 
 TEST(Composition_RetainedEdgesSurviveMaintainAndRetireDependents, RuntimeFixture) {
@@ -143,17 +128,14 @@ TEST(Composition_RetainedEdgesSurviveMaintainAndRetireDependents, RuntimeFixture
     auto provider = root.emplace<Number>("provider", 7);
     auto first = root.emplace<NeedsNumber>("first", provider);
     auto second = root.emplace<MaybeNumber>("second", root.find<Number>("provider"));
-    auto list = root.emplace<NumberList>("list", root.children<Number>());
     nodes.ops.maintain();
     REQUIRE(nodes.dependencies.retained(first.id(), provider.id()));
     nodes.ops.retireBranch(provider.id());
     REQUIRE(nodes.registry.require(first.id()).state == NodeState::Retiring);
     REQUIRE(nodes.registry.require(second.id()).state == NodeState::Retiring);
-    REQUIRE(nodes.registry.require(list.id()).state == NodeState::Retiring);
     nodes.ops.collectRetired();
     REQUIRE(!nodes.registry.get(first.id()));
     REQUIRE(!nodes.registry.get(second.id()));
-    REQUIRE(!nodes.registry.get(list.id()));
 }
 
 TEST(Composition_ExportsBelongToTheirObject, RuntimeFixture) {
@@ -217,31 +199,33 @@ TEST(Composition_SharedAmbiguityAndCollectionRollback, RuntimeFixture) {
     auto one = root.emplaceShared<Number>("one", 1);
     auto consumerBranch = root.branch("consumer");
     auto mounted = consumerBranch.mount<Number>();
-    auto consumer = consumerBranch.emplace<NeedsNumber>("object", mounted.ref());
+    auto consumer = consumerBranch.emplace<NeedsNumber>("object", mounted);
     REQUIRE(&consumer->number == one.get());
     REQUIRE(nodes.dependencies.retained(consumer.id(), one.id()));
     auto two = root.emplaceShared<Number>("two", 2);
     // The only candidate was pinned by its first use: a second one does not make it ambiguous.
-    REQUIRE(consumerBranch.mount<Number>().ref().get() == one.get());
+    REQUIRE(consumerBranch.mount<Number>().get() == one.get());
     bool rejected = false;
 
-    auto snapshot = Selection<Number>{std::vector<Ref<Number>>{two, one}};
     nodes.ops.destroyBranch(one.id());
-    // A selection containing an expired identity must fail without partial edges.
+    // A constructor argument list containing an expired identity must fail without partial edges.
     rejected = false;
-    try { root.emplace<NumberList>("expired-snapshot", snapshot); }
+    try { root.emplace<NeedsTwoNumbers>("expired-ref", two, one); }
     catch (const std::exception&) { rejected = true; }
     REQUIRE(rejected);
-    const auto numberType = fixture.run_ctx.blueprints.id<NumberList>();
-    REQUIRE(nodes.registry.find("expired-snapshot", fixture.root, numberType) == InvalidNodeId);
+    const auto numberType = fixture.run_ctx.blueprints.id<NeedsTwoNumbers>();
+    REQUIRE(nodes.registry.find("expired-ref", fixture.root, numberType) == InvalidNodeId);
     REQUIRE(nodes.dependencies.dependents(two.id()).empty());
 }
 
 TEST(Composition_ExplicitAPIsAndRequiredAmbiguity, RuntimeFixture) {
     auto root = fixture.build(fixture.root);
+    auto& nodes = fixture.run_ctx.nodes;
     root.emplace<FirstNumber, NumberAPI>("same");
     root.emplace<SecondNumber, NumberAPI>("same");
-    REQUIRE(root.collect<NumberAPI>().size() == 2);
+    auto collected = NodeConfigure{fixture.root, nodes, fixture.root}.collect<NumberAPI>();
+    REQUIRE(collected.size() == 2);
+    REQUIRE(collected[0]->value() + collected[1]->value() == 3);
     bool rejected = false;
     try { root.require<NumberAPI>("same"); }
     catch (const std::exception&) { rejected = true; }
@@ -250,13 +234,6 @@ TEST(Composition_ExplicitAPIsAndRequiredAmbiguity, RuntimeFixture) {
     try { root.require<NumberAPI>("missing"); }
     catch (const std::exception&) { rejected = true; }
     REQUIRE(rejected);
-    struct APIList {
-        explicit APIList(std::vector<NumberAPI*> values) : values(std::move(values)) {}
-        std::vector<NumberAPI*> values;
-    };
-    auto list = root.emplace<APIList>("all", root.collect<NumberAPI>());
-    REQUIRE(list->values.size() == 2);
-    REQUIRE(list->values[0]->value() + list->values[1]->value() == 3);
 }
 
 namespace {
@@ -280,8 +257,6 @@ struct ExportMethods {
 static_assert(!std::is_copy_constructible_v<NodeBuild>);
 static_assert(!std::is_copy_assignable_v<NodeBuild>);
 static_assert(std::is_nothrow_move_constructible_v<NodeBuild>);
-static_assert(!std::is_copy_constructible_v<MountBuild<ExternalResource>>);
-static_assert(std::is_nothrow_move_constructible_v<MountBuild<ExternalResource>>);
 static_assert(!std::is_copy_constructible_v<ObjectBuild<ExternalResource>>);
 static_assert(std::is_nothrow_move_constructible_v<ObjectBuild<ExternalResource>>);
 static_assert(std::is_copy_constructible_v<Ref<ExternalResource>>);
@@ -353,13 +328,8 @@ TEST(Composition_MovedAndExpiredBuildersAreRevoked, RuntimeFixture) {
     try { source.param("stopCalls", &ExternalResource::stopCalls); }
     catch (const std::exception&) { rejected = true; }
     REQUIRE(rejected);
-    auto mount = moved.mount<ExternalResource>();
-    auto mounted = std::move(mount);
-    rejected = false;
-    try { mount.ref(); }
-    catch (const std::exception&) { rejected = true; }
-    REQUIRE(rejected);
-    REQUIRE(mounted.ref().get() == owner.get());
+    auto mounted = moved.mount<ExternalResource>();
+    REQUIRE(mounted.get() == owner.get());
     auto child = moved.branch("old");
     const auto childId = child.id();
     fixture.run_ctx.nodes.ops.destroyBranch(childId);
@@ -412,7 +382,7 @@ TEST(Composition_NestsAnotherPackageComposition, RuntimeFixture) {
     const NodeId inner = root.compose("Inner", "inner");
     auto& nodes = fixture.run_ctx.nodes;
     REQUIRE(nodes.registry.require(inner).parent == fixture.root);
-    REQUIRE(root.collect<Storage>().size() == 1);
+    REQUIRE(NodeConfigure(fixture.root, nodes, fixture.root).collect<Storage>().size() == 1);
 
     bool unknown = false;
     try { root.compose("Missing"); } catch (const ExceptionBase&) { unknown = true; }
@@ -576,13 +546,13 @@ TEST(Composition_BranchBecomesObjectNodeAfterChildren, RuntimeFixture,
 
     REQUIRE(nodes.registry.require(first).kind == NodeKind::Object);
     REQUIRE(root.tree().label(first) == "View:first");
-    REQUIRE(root.collect<ViewAPI>().size() == 2);
+    REQUIRE(NodeConfigure(fixture.root, nodes, fixture.root).collect<ViewAPI>().size() == 2);
     REQUIRE(root.require<ViewAPI>("second")->camera() == 2);
 
     nodes.ops.retireBranch(first);
     nodes.ops.maintain();
     REQUIRE(nodes.registry.get(first) == nullptr);
-    REQUIRE(root.collect<ViewController>().size() == 1);
+    REQUIRE(NodeConfigure(fixture.root, nodes, fixture.root).collect<ViewController>().size() == 1);
     REQUIRE(nodes.registry.get(second) != nullptr);
 }
 

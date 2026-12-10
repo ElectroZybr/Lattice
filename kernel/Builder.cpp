@@ -137,7 +137,7 @@ void Builder::move(NodeId id, NodeId newParent, NodeId before) {
       nodeSystem_.mutations.emit(*recorded);
     return;
   }
-  if (node.kind == NodeKind::Slot || node.kind == NodeKind::Binding ||
+  if (node.kind == NodeKind::Slot ||
       nodeSystem_.ops.root(id) != nodeSystem_.ops.root(newParent) ||
       nodeSystem_.ops.isUnder(newParent, id))
     throw Exception<Builder>("Cannot move node #{} under node #{}", id,

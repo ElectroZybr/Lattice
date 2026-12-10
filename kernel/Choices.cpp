@@ -83,7 +83,13 @@ void Choices::offer(ContextScopeId scope, RoleId role) {
 }
 
 void Choices::declare(ContextScopeId scope, RoleId role) {
-  std::erase_if(points_, [&](const auto &point) { return !alive(*point); });
+  std::erase_if(points_, [&](const auto &point) {
+    if (alive(*point))
+      return false;
+    if (point->param != InvalidExportId)
+      nodes_.exports.drop(point->param);
+    return true;
+  });
   if (param(scope, role) != InvalidExportId)
     return;
   const auto *entry = nodes_.context.scope(scope);
@@ -125,11 +131,26 @@ void Choices::declare(ContextScopeId scope, RoleId role) {
           return {};
         }
         const auto resolution = nodes_.context.resolveInfo(at->scope, at->role);
+        std::vector<NodeId> matches;
         for (const NodeId candidate : resolution.candidates)
-          if (label(candidate, resolution.candidates) == value) {
-            nodes_.context.set(at->scope, at->role, candidate);
-            return {};
-          }
+          if (label(candidate, resolution.candidates) == value)
+            matches.push_back(candidate);
+        if (matches.size() == 1) {
+          nodes_.context.set(at->scope, at->role, matches.front());
+          return {};
+        }
+        if (matches.size() > 1) {
+          std::vector<std::string> matchedLabels;
+          matchedLabels.reserve(matches.size());
+          for (const NodeId candidate : matches)
+            matchedLabels.push_back(
+                std::format("{} (#{})", label(candidate, resolution.candidates),
+                            candidate));
+          return reject(
+              ParamError::Choice,
+              std::format("'{}' is ambiguous among candidates", value), 0,
+              value.size(), std::move(matchedLabels));
+        }
         return reject(ParamError::Choice,
                       std::format("'{}' is not a candidate", value), 0,
                       value.size(), labels(*at));
@@ -191,33 +212,42 @@ BlueprintId Choices::implementation(BlueprintId api,
   return InvalidBlueprintId;
 }
 
-ParamResult Choices::choose(SlotPoint &point, std::string_view name) {
-  if (!alive(point) ||
-      nodes_.registry.require(point.slot).state != NodeState::Active)
+ParamResult Choices::choose(NodeId slot, std::string_view name) {
+  auto *point = slotPoint(slot);
+  if (!point || nodes_.registry.require(slot).state != NodeState::Active)
     return reject(ParamError::Invalid, "the slot is gone or retiring");
+  const BlueprintId api = point->api;
   if (name.empty())
     return reject(ParamError::Invalid,
                   "a slot is not emptied: choose an implementation", 0, 0,
-                  implementationLabels(point.api));
-  const BlueprintId chosen = implementation(point.api, name);
+                  implementationLabels(api));
+  const BlueprintId chosen = implementation(api, name);
   if (chosen == InvalidBlueprintId)
     return reject(ParamError::Choice,
                   std::format("'{}' is no implementation of '{}'", name,
-                              nodes_.blueprints.require(point.api).name),
-                  0, name.size(), implementationLabels(point.api));
+                              nodes_.blueprints.require(api).name),
+                  0, name.size(), implementationLabels(api));
   retry_ = true;
   try {
-    point.wanted =
-        nodes_.factory.choice(point.slot, chosen) ? InvalidBlueprintId : chosen;
+    const bool done = nodes_.factory.choice(slot, chosen);
+    if (auto *updated = slotPoint(slot))
+      updated->wanted = done ? InvalidBlueprintId : chosen;
   } catch (const std::exception &error) {
-    point.wanted = InvalidBlueprintId;
+    if (auto *updated = slotPoint(slot))
+      updated->wanted = InvalidBlueprintId;
     return reject(ParamError::Invalid, error.what());
   }
   return {};
 }
 
 void Choices::declareSlot(NodeId slot) {
-  std::erase_if(slots_, [&](const auto &point) { return !alive(*point); });
+  std::erase_if(slots_, [&](const auto &point) {
+    if (alive(*point))
+      return false;
+    if (point->param != InvalidExportId)
+      nodes_.exports.drop(point->param);
+    return true;
+  });
   if (slotPoint(slot))
     return;
   const auto &node = nodes_.registry.require(slot);
@@ -255,7 +285,9 @@ void Choices::declareSlot(NodeId slot) {
                    ? std::string{}
                    : implementationLabel(shown, at->api);
       },
-      [this, at](const std::string &value) { return choose(*at, value); },
+      [this, slot = at->slot](const std::string &value) {
+        return choose(slot, value);
+      },
       [this, at] {
         return alive(*at) ? implementationLabels(at->api)
                           : std::vector<std::string>{};
@@ -266,13 +298,13 @@ void Choices::declareSlot(NodeId slot) {
 }
 
 bool Choices::select(NodeId slot, std::string_view name) {
-  auto *point = slotPoint(slot);
-  if (!point)
+  if (!slotPoint(slot))
     throw Exception<Choices>("Node #{} is not a live slot", slot);
-  const auto result = choose(*point, name);
+  const auto result = choose(slot, name);
   if (!result)
     throw Exception<Choices>("{}", result.rejection().message);
-  return point->wanted == InvalidBlueprintId;
+  auto *updated = slotPoint(slot);
+  return !updated || updated->wanted == InvalidBlueprintId;
 }
 
 void Choices::fill(NodeId slot) {
@@ -291,6 +323,30 @@ void Choices::fill() {
       waiting.push_back(point->slot);
   for (const NodeId slot : waiting)
     fill(slot);
+}
+
+void Choices::onNodeRemoved(NodeId id) {
+  std::erase_if(slots_, [&](const auto &point) {
+    if (point->slot != id && alive(*point))
+      return false;
+    if (point->param != InvalidExportId)
+      nodes_.exports.drop(point->param);
+    return true;
+  });
+  std::erase_if(points_, [&](const auto &point) {
+    if (point->owner != id && alive(*point))
+      return false;
+    if (point->param != InvalidExportId)
+      nodes_.exports.drop(point->param);
+    return true;
+  });
+  std::erase_if(pending_, [&](const auto &entry) {
+    if (entry->branch != id)
+      return false;
+    if (entry->placeholder != InvalidExportId)
+      nodes_.exports.drop(entry->placeholder);
+    return true;
+  });
 }
 
 void Choices::onBlueprintRemoved(BlueprintId id) {
@@ -324,10 +380,12 @@ void Choices::maintain() {
     if (!point || point->wanted != wanted)
       continue;
     try {
-      if (nodes_.factory.choice(slot, wanted))
-        point->wanted = InvalidBlueprintId;
+      const bool done = nodes_.factory.choice(slot, wanted);
+      if (auto *updated = slotPoint(slot))
+        updated->wanted = done ? InvalidBlueprintId : wanted;
     } catch (const std::exception &error) {
-      point->wanted = InvalidBlueprintId;
+      if (auto *updated = slotPoint(slot))
+        updated->wanted = InvalidBlueprintId;
       Message::error("Choices", "Slot #{} keeps no implementation: {}", slot,
                      error.what());
     }

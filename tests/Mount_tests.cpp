@@ -28,9 +28,9 @@ TEST(Mount_RetainsSharedProvider, RuntimeFixture,
     auto branch = root.branch("consumer");
 
     auto mounted = branch.mount<Device>();
-    const auto consumer = branch.emplace<Consumer>("consumer", mounted.ref());
+    const auto consumer = branch.emplace<Consumer>("consumer", mounted);
 
-    REQUIRE(mounted.target() == device.id());
+    REQUIRE(mounted.id() == device.id());
     REQUIRE(&consumer->device == device.get());
     REQUIRE(nodes.dependencies.retained(branch.id(), device.id()));
     REQUIRE(nodes.dependencies.retained(consumer.id(), device.id()));

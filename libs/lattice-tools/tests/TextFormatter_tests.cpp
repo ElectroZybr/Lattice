@@ -1,9 +1,6 @@
-#include <Lattice/tests/RuntimeFixture.hpp>
 #include <lattice-test/Tests.hpp>
 #include <lattice-tools/TextFormatter.hpp>
 #include <lattice-tools/TextPattern.hpp>
-
-#include <vector>
 
 namespace Lattice {
 
@@ -14,17 +11,6 @@ TEST(TextFormatter_RgbMarkupAndTrueColorOutput, Fixture,
 
   REQUIRE(text.markup() == "<#7aa2f7>title</>");
   REQUIRE(text.render() == "\033[38;2;122;162;247mtitle\033[0m");
-}
-
-TEST(TextFormatter_StyleParameterCodec, RuntimeFixture,
-     "TextStyle should remain an ordinary parameter through ParamAdapter.") {
-  TextStyle style = TextStyle::Bold | TextStyle::rgb(0x7aa2f7);
-  const ExportId id = fixture.build(fixture.root).param("style", style);
-
-  REQUIRE(fixture.run_ctx.nodes.exports.value(id).get<std::string>() ==
-          "#7aa2f7 bold");
-  REQUIRE(fixture.run_ctx.nodes.exports.set(id, Value{"#f7768e dim"}));
-  REQUIRE(style == (TextStyle::Dim | TextStyle::rgb(0xf7768e)));
 }
 
 TEST(TextFormatter_SemanticThemeTags, Fixture,

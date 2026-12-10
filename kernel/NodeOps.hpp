@@ -139,6 +139,7 @@ private:
   uint64_t nextStatusObserver_ = 1;
   std::chrono::milliseconds stallTimeout_{2000};
   std::vector<std::vector<NodeId>> retiring_;
+  uint64_t retiringVersion_ = 0;
   std::vector<NodeId> destroying_;
 };
 
