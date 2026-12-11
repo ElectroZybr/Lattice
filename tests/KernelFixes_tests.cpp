@@ -65,9 +65,21 @@ struct ExportCheckOnRetire {
   }
 };
 
+struct SlotChild;
+struct SlotImplA;
+
+struct SlotSubtreeState {
+  static inline SlotChild *child = nullptr;
+  static inline SlotImplA *impl = nullptr;
+};
+
 struct SlotChild {
   bool ready = true;
   int retireCalls = 0;
+  ~SlotChild() {
+    if (SlotSubtreeState::child == this)
+      SlotSubtreeState::child = nullptr;
+  }
 };
 
 struct SlotImplA {
@@ -75,15 +87,14 @@ struct SlotImplA {
   bool ready = true;
   int retireCalls = 0;
   explicit SlotImplA(SlotChild &c) : child(c) {}
+  ~SlotImplA() {
+    if (SlotSubtreeState::impl == this)
+      SlotSubtreeState::impl = nullptr;
+  }
 };
 
 struct SlotImplB {
   int v = 2;
-};
-
-struct SlotSubtreeState {
-  static inline SlotChild *child = nullptr;
-  static inline SlotImplA *impl = nullptr;
 };
 
 Ref<SlotImplB> composeSlotB(NodeBuild &s) {

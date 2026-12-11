@@ -29,6 +29,7 @@
 #include <Lattice/kernel/Requirements.hpp>
 #include <Lattice/kernel/ServiceAPI.hpp>
 #include <lattice-messages/Messages.hpp>
+#include <lattice-tools/Charconv.hpp>
 #include <lattice-tools/Exception.hpp>
 
 namespace Lattice {
@@ -455,7 +456,7 @@ private:
                                                : raw.substr(pos, comma - pos));
       float component = 0.0f;
       const auto [end, ec] =
-          std::from_chars(token.data(), token.data() + token.size(), component);
+          Lattice::fromChars(token.data(), token.data() + token.size(), component);
       if (ec != std::errc{} || end != token.data() + token.size() ||
           !std::isfinite(component))
         throw Exception<Runtime>("Invalid vector component '{}' for '{}'",
@@ -480,7 +481,7 @@ private:
     if (current.is<int64_t>()) {
       int64_t v = 0;
       const auto [end, ec] =
-          std::from_chars(raw.data(), raw.data() + raw.size(), v);
+          Lattice::fromChars(raw.data(), raw.data() + raw.size(), v);
       if (ec != std::errc{} || end != raw.data() + raw.size())
         throw Exception<Runtime>("Expected integer for '{}', got '{}'", path,
                                  raw);
@@ -489,7 +490,7 @@ private:
     if (current.is<double>()) {
       double v = 0.0;
       const auto [end, ec] =
-          std::from_chars(raw.data(), raw.data() + raw.size(), v);
+          Lattice::fromChars(raw.data(), raw.data() + raw.size(), v);
       if (ec != std::errc{} || end != raw.data() + raw.size() ||
           !std::isfinite(v))
         throw Exception<Runtime>("Expected number for '{}', got '{}'", path,
