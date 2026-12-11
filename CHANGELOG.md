@@ -4,6 +4,19 @@
 
 ## Не выпущено
 
+## 2.0.0 — 2026-12-11
+
+### Что менять у себя
+
+- **Заголовочная граница и `.runtime()`**: `Composition.hpp` и `NodeViews.hpp` больше не включают внутренние заголовки; публичный `.runtime()` у `Ref`/`Slot` закрыт (для метаинфраструктуры подключайте `<Lattice/kernel/MetaAccess.hpp>`).
+- **Удалённые примитивы ядра**: вместо `NodeKind::Binding`/`NodeFactory::binding`, `NodeContext::activeScopes_*`, `Exports::dump()`, `NodeBuild::children`/`collect`, `Selection<T>` и `MountBuild<T>` используйте `NodeConfigure::children`/`collect` и прямой `Ref<T>` из `NodeBuild::mount<T>()`.
+- **Сообщения вместо логгера в ядре**: `Lattice` переведён на `lattice-messages` и больше не зависит от `lattice-logger`/`lattice-sysinfo`; подключение терминального логгера (`LogSystem::attachMessages`), разбор `--verbose` и вывод `SystemInfo::Output::print()` выполняются приложением.
+- **Запуск `Runtime`**: удалены `StartupConfig.hpp` и `lattice.toml`; перейдите на 3-фазный `bootstrap(packageId)` и явный `ServiceLaunch::Host` в `ObjectBuild::service(...)`.
+- **`ParamChange` и `ParamError`**: добавлены `ParamChange::Link`, `ParamChange::Follow`, `ParamChange::Range`, `ParamChange::Lock`, `ParamChange::Override` и `ParamError::Link` — обновите наблюдателей, которые считали всё кроме `Set` сбросом.
+- **`TableType`**: сравнение идёт по имени и раскладке, добавлены `assign`, `read`, `write`.
+
+### Изменения
+
 - **добавлено** Заголовочные контракты `Lattice::Document`, `Lattice::DocumentIO` и `Lattice::FileVariants` в `libs/lattice-tools/` (`Document.hpp`, `FileVariants.hpp`) с тестами `Document_tests.cpp`.
 - **сломано** Закрыт публичный доступ `.runtime()` у `Ref`/`Slot` (для метаинфраструктуры выделен `<Lattice/kernel/MetaAccess.hpp>`); заголовочная граница `Composition.hpp`/`NodeViews.hpp` очищена от внутренних заголовков (`ExportTypes.hpp`, `ExportsView.{hpp,cpp}`, `NodeViews.cpp`, тест `HeaderBoundary_tests.cpp`).
 - **добавлено** `Table::columnUnit(index)` и `Table::stamp()` в контракте таблицы (`lattice-tools/TableAPI.hpp`), хранение единиц колонок и монотонного штампа изменений в `BasicTable` (`addColumn(name, unit)`, `setColumnUnit`), а также необязательное поле `unit` в действии `columns` из `exportTable`.
