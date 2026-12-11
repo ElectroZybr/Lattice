@@ -280,6 +280,13 @@ public:
     return column(index).type().write != nullptr;
   }
 
+  /// Native unit symbol of a column (empty when dimensionless or unspecified).
+  virtual std::string_view columnUnit(size_t /*index*/) const { return {}; }
+
+  /// Monotonic non-zero snapshot version that changes when table contents or
+  /// schema change; 0 means the table does not track a version stamp.
+  virtual uint64_t stamp() const noexcept { return 0; }
+
   size_t addRow() { return addRows(1); }
 
   template <typename... Values>

@@ -4,6 +4,9 @@
 
 ## Не выпущено
 
+- **добавлено** Заголовочные контракты `Lattice::Document`, `Lattice::DocumentIO` и `Lattice::FileVariants` в `libs/lattice-tools/` (`Document.hpp`, `FileVariants.hpp`) с тестами `Document_tests.cpp`.
+- **сломано** Закрыт публичный доступ `.runtime()` у `Ref`/`Slot` (для метаинфраструктуры выделен `<Lattice/kernel/MetaAccess.hpp>`); заголовочная граница `Composition.hpp`/`NodeViews.hpp` очищена от внутренних заголовков (`ExportTypes.hpp`, `ExportsView.{hpp,cpp}`, `NodeViews.cpp`, тест `HeaderBoundary_tests.cpp`).
+- **добавлено** `Table::columnUnit(index)` и `Table::stamp()` в контракте таблицы (`lattice-tools/TableAPI.hpp`), хранение единиц колонок и монотонного штампа изменений в `BasicTable` (`addColumn(name, unit)`, `setColumnUnit`), а также необязательное поле `unit` в действии `columns` из `exportTable`.
 - **сломано** Удалены дублирующие и неиспользуемые примитивы ядра: `NodeKind::Binding` и `NodeFactory::binding`, глобальные overlay-области `NodeContext::activeScopes_` (`activate`/`deactivate`/`isActive`/`active`/`activeScopes`), `Exports::dump()` (убрана зависимость `Exports.hpp` от `TreeFormatter.hpp`), снимки сборки `NodeBuild::children`/`collect` и `Selection<T>` (для наборов используется `NodeConfigure::children`/`collect`), а также обёртка `MountBuild<T>` (`NodeBuild::mount<T>()` теперь напрямую возвращает `Ref<T>`).
 
 - **добавлено** Заголовочный `Lattice::Revision` и `ParamBuild::watch()` для отслеживания фоновых изменений параметров в `maintain()` без доступа к `Exports`; перегрузки `ObjectBuild::param` и `NodeBuild::param` для read-only/вычисляемых параметров с геттером, сеттером, вариантами и поддержкой `executeOn`.

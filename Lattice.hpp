@@ -4,6 +4,7 @@
 #include <Lattice/kernel/BasicTable.hpp>
 #include <Lattice/kernel/Blueprints.hpp>
 #include <Lattice/kernel/Exports.hpp>
+#include <Lattice/kernel/ExportsView.hpp>
 #include <Lattice/kernel/Mutations.hpp>
 #include <Lattice/kernel/NodeHandlers.hpp>
 #include <Lattice/kernel/NodeViews.hpp>

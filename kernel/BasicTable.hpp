@@ -24,8 +24,9 @@ class BasicTable final : public Table {
     class ColumnStorage {
     public:
         template<typename T>
-        ColumnStorage(std::in_place_type_t<T>, std::string name, size_t size)
+        ColumnStorage(std::in_place_type_t<T>, std::string name, size_t size, std::string unit = {})
             : name_(std::move(name)),
+              unit_(std::move(unit)),
               type_(tableType<T>()),
               data_(new T[size]),
               size_(size),
@@ -47,6 +48,7 @@ class BasicTable final : public Table {
 
         ColumnStorage(ColumnStorage&& other) noexcept
             : name_(std::move(other.name_)),
+              unit_(std::move(other.unit_)),
               type_(other.type_),
               data_(std::exchange(other.data_, nullptr)),
               size_(std::exchange(other.size_, 0)),
@@ -61,6 +63,8 @@ class BasicTable final : public Table {
         }
 
         std::string_view name() const noexcept { return name_; }
+        std::string_view unit() const noexcept { return unit_; }
+        void setUnit(std::string unit) { unit_ = std::move(unit); }
         TableType type() const noexcept { return type_; }
         const void* data() const noexcept { return data_; }
         void* data() noexcept { return data_; }
@@ -78,6 +82,7 @@ class BasicTable final : public Table {
         using Resize = void* (*)(void*, size_t, size_t);
 
         std::string name_;
+        std::string unit_;
         TableType type_;
         void* data_ = nullptr;
         size_t size_ = 0;
@@ -115,14 +120,28 @@ public:
         };
     }
 
+    std::string_view columnUnit(size_t index) const override {
+        if (index >= columns_.size())
+            throw Exception<BasicTable>(
+                "Column {} is out of range [0, {})",
+                index,
+                columns_.size()
+            );
+
+        return columns_[index].unit();
+    }
+
+    uint64_t stamp() const noexcept override { return stamp_; }
+
     void resize(size_t rows) override {
         for (auto& column : columns_)
             column.resize(rows);
         rows_ = rows;
+        bumpStamp();
     }
 
     template<typename T>
-    void addColumn(std::string name) {
+    void addColumn(std::string name, std::string unit = {}) {
         using Value = std::remove_cv_t<T>;
         static_assert(std::is_default_constructible_v<Value>,
             "BasicTable columns must be default constructible");
@@ -135,13 +154,31 @@ public:
             throw Exception<BasicTable>("Column '{}' already exists", name);
 
         const size_t index = columns_.size();
-        columns_.emplace_back(std::in_place_type<Value>, std::move(name), rows_);
+        columns_.emplace_back(std::in_place_type<Value>, std::move(name), rows_, std::move(unit));
         try {
             columnIndices_.emplace(columns_.back().name(), index);
         } catch (...) {
             columns_.pop_back();
             throw;
         }
+        bumpStamp();
+    }
+
+    void setColumnUnit(size_t index, std::string unit) {
+        if (index >= columns_.size())
+            throw Exception<BasicTable>(
+                "Column {} is out of range [0, {})",
+                index,
+                columns_.size()
+            );
+
+        columns_[index].setUnit(std::move(unit));
+        bumpStamp();
+    }
+
+    void setColumnUnit(std::string_view name, std::string unit) {
+        requireColumn(name).setUnit(std::move(unit));
+        bumpStamp();
     }
 
     template<typename T>
@@ -149,6 +186,7 @@ public:
         using Value = std::remove_cv_t<T>;
         ColumnStorage& storage = requireColumn(name);
         requireType<Value>(storage);
+        bumpStamp();
         return {static_cast<Value*>(storage.data()), rows_};
     }
 
@@ -164,11 +202,19 @@ protected:
         if (row >= rows_)
             throw Exception<BasicTable>("Row {} is out of range", row);
 
+        bumpStamp();
         ColumnStorage& storage = columns_[column];
         return static_cast<std::byte*>(storage.data()) + row * storage.type().size;
     }
 
+    void written(size_t /*column*/, size_t /*row*/) override { bumpStamp(); }
+
 private:
+    void bumpStamp() noexcept {
+        if (++stamp_ == 0)
+            ++stamp_;
+    }
+
     ColumnStorage& requireColumn(std::string_view name) {
         const auto found = columnIndices_.find(name);
         if (found == columnIndices_.end())
@@ -188,6 +234,7 @@ private:
     }
 
     size_t rows_ = 0;
+    uint64_t stamp_ = 1;
     std::deque<ColumnStorage> columns_;
     std::unordered_map<std::string_view, size_t> columnIndices_;
 };

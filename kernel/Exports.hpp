@@ -9,7 +9,6 @@
 #include <functional>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -23,6 +22,7 @@
 
 #include <Lattice/kernel/Compiler.hpp>
 #include <Lattice/kernel/Consts.hpp>
+#include <Lattice/kernel/ExportTypes.hpp>
 #include <Lattice/kernel/Mutations.hpp>
 #include <Lattice/kernel/Revision.hpp>
 #include <lattice-messages/Messages.hpp>
@@ -32,168 +32,6 @@
 #include <lattice-tools/Value.hpp>
 
 namespace Lattice {
-
-enum class ContextResolutionState : uint8_t;
-
-enum class ExportKind : uint8_t { Param, Action };
-
-struct Param {
-  void *object = nullptr;
-  Value (*get)(const void *) = nullptr;
-  ParamResult (*set)(void *, const Value &) = nullptr;
-};
-
-/**
- * Non-owning reference to a structured action result.
- *
- * The referenced object must remain alive until the caller has consumed the
- * ActionContext output.
- */
-class ActionView {
-public:
-  template <typename T>
-  explicit ActionView(T &object) noexcept
-      : object_(&object), type_(typeKey<std::remove_cvref_t<T>>()) {}
-
-  std::string_view type() const noexcept { return type_; }
-
-  template <typename T> bool is() const noexcept {
-    return type_ == typeKey<std::remove_cvref_t<T>>();
-  }
-
-  template <typename T> const std::remove_cvref_t<T> &as() const {
-    using View = std::remove_cvref_t<T>;
-    if (!is<View>())
-      throw Exception<ActionView>("View contains '{}', requested '{}'", type_,
-                                  typeKey<View>());
-    return *static_cast<const View *>(object_);
-  }
-
-private:
-  const void *object_ = nullptr;
-  std::string_view type_;
-};
-
-using ActionOutput = std::variant<Value, ActionView>;
-
-class ActionContext {
-public:
-  explicit ActionContext(NodeId node = InvalidNodeId) : node_(node) {}
-
-  NodeId node() const noexcept { return node_; }
-  void setNode(NodeId node) noexcept { node_ = node; }
-
-  void emit(Value value) { output_.emplace_back(std::move(value)); }
-
-  template <typename T> void present(const T &view) {
-    output_.emplace_back(std::in_place_type<ActionView>, view);
-  }
-
-  template <typename T> void present(const T &&) = delete;
-
-  void recordMutation(MutationEvent event) {
-    mutations_.push_back(std::move(event));
-  }
-
-  std::span<const ActionOutput> output() const noexcept { return output_; }
-
-private:
-  friend class Exports;
-
-  std::vector<MutationEvent> takeMutations() noexcept {
-    return std::exchange(mutations_, {});
-  }
-
-  NodeId node_ = InvalidNodeId;
-  std::vector<ActionOutput> output_;
-  std::vector<MutationEvent> mutations_;
-};
-
-struct Action {
-  std::function<void(ActionContext &, std::span<const Value>)> invoke;
-  std::vector<Value> argumentTypes;
-  std::vector<std::string> argumentNames;
-  size_t requiredArguments = 0;
-};
-
-/// The names of an action's arguments, one per argument: tools show them, not
-/// the types.
-template <size_t N> struct ArgumentNames {
-  std::array<std::string_view, N> names{};
-  ArgumentNames()
-    requires(N == 0)
-  = default;
-  template <class... S>
-    requires(sizeof...(S) == N && N != 0 &&
-             (std::convertible_to<const S &, std::string_view> && ...))
-  ArgumentNames(const S &...values) : names{std::string_view(values)...} {}
-};
-
-struct Export {
-  std::string name;
-  NodeId owner = InvalidNodeId;
-  uint32_t slot = 0; // index in the params or the actions of Exports, by kind
-  ExportKind kind = ExportKind::Param;
-  /// A param over functions of its source (accessor): the owner's executor is
-  /// not its.
-  bool accessor = false;
-  /// Has a link or exports following it (ExportLink): writes and calls take the
-  /// slow path only then.
-  bool linked = false;
-  /// A param asking a question (Exports::await) until a value is written.
-  bool awaiting = false;
-  /// Soft guard: not intended for casual editing (unlockable via setLocked).
-  bool locked = false;
-  /// Opaque unit identifier (0 = unitless); interpretation lives outside the
-  /// kernel.
-  uint16_t unit = 0;
-};
-
-/// Set — a write, Link — a link was put (the value is the target's now), Follow
-/// — the value came by a link, Lock — locked state toggled, Override —
-/// ephemeral startup override (no Set/Link, not persisted).
-enum class ParamChange : uint8_t {
-  Set,
-  Reset,
-  Remove,
-  Link,
-  Follow,
-  Range,
-  Lock,
-  Override
-};
-
-/// Where an export points: `scene = &bg`. A broken link (its target is gone)
-/// keeps the name and the last value.
-struct ExportLink {
-  ExportId target = InvalidExportId;
-  std::string name;
-  int8_t component = -1; // -1 = whole value, 0..3 = .x/.y/.z/.w
-};
-
-struct ResolvedExport {
-  ExportId id = InvalidExportId;
-  void *object = nullptr;
-  Value (*get)(const void *) = nullptr;
-  ParamResult (*set)(void *, const Value &) = nullptr;
-  void (*invoke)(void *, ActionContext &, std::span<const Value>) = nullptr;
-  std::span<const Value> argumentTypes;
-  std::span<const std::string> argumentNames;
-  size_t requiredArguments = 0;
-
-  explicit operator bool() const noexcept {
-    return object || get || set || invoke;
-  }
-};
-
-struct VisibleExport {
-  RoleId role = InvalidRoleId;
-  NodeId owner = InvalidNodeId;
-  ExportId exportId = InvalidExportId;
-  ContextScopeId scope = InvalidContextScopeId;
-  ContextResolutionState state{};
-  bool global = false;
-};
 
 /// Work on the thread that owns an object's state (its command queue).
 struct Executor {
@@ -218,16 +56,6 @@ struct ParamState {
 };
 
 namespace detail {
-
-template <class... Args> inline constexpr bool leadingContext = false;
-template <class... Rest>
-inline constexpr bool leadingContext<ActionContext &, Rest...> = true;
-
-/// Arguments of a method an action exports: a leading ActionContext& is not
-/// one.
-template <class... Args>
-inline constexpr size_t exportedArguments =
-    sizeof...(Args) - (leadingContext<Args...> ? 1 : 0);
 
 inline std::string_view valueKind(const Value &value) {
   static constexpr std::string_view names[] = {"string", "integer", "number",
@@ -736,10 +564,6 @@ class Exports {
   };
   std::unordered_map<ExportId, Links> links_;
   std::vector<ExportId> brokenLinks_;
-  std::atomic<bool> hasDirty_{false};
-  mutable std::mutex dirtyMutex_;
-  std::vector<ExportId> dirty_;
-  std::vector<ExportId> flushScratch_;
   struct WatchedParam {
     ExportId id = InvalidExportId;
     const Revision *revision = nullptr;
@@ -1327,17 +1151,6 @@ public:
     return out;
   }
 
-  /// Mark an export whose underlying state changed outside `Exports::set` (e.g.
-  /// a read-only simulation counter updated from a worker thread). Thread-safe.
-  void markChanged(ExportId id) {
-    if (id == InvalidExportId)
-      return;
-    std::lock_guard lock(dirtyMutex_);
-    if (std::ranges::find(dirty_, id) == dirty_.end())
-      dirty_.push_back(id);
-    hasDirty_.store(true, std::memory_order_release);
-  }
-
   /// Watch a header-only Revision counter for a read-only/derived param updated
   /// from another thread; maintain() drains changes automatically.
   void watch(ExportId id, const Revision &revision) {
@@ -1354,21 +1167,12 @@ public:
     watched_.push_back({id, &revision, initial});
   }
 
-  /// Drain marked exports and watched Revisions on the host thread, notifying
-  /// observers and pushing updated values to any followers. Fast no-op when
-  /// nothing changed.
+  /// Drain watched Revisions on the host thread, notifying observers and
+  /// pushing updated values to any followers. Fast no-op when nothing changed.
   void flushChanged() {
-    if (watched_.empty() && !hasDirty_.load(std::memory_order_acquire))
-        [[likely]]
+    if (watched_.empty()) [[likely]]
       return;
     std::vector<ExportId> batch;
-    if (hasDirty_.load(std::memory_order_acquire)) {
-      std::lock_guard lock(dirtyMutex_);
-      batch.swap(flushScratch_);
-      batch.clear();
-      batch.swap(dirty_);
-      hasDirty_.store(false, std::memory_order_release);
-    }
     for (auto &entry : watched_) {
       const uint64_t current = entry.revision->read();
       if (current != entry.seen) {
@@ -1388,10 +1192,6 @@ public:
       if (linked && live(id))
         push(id, current);
     }
-    batch.clear();
-    std::lock_guard lock(dirtyMutex_);
-    if (flushScratch_.capacity() < batch.capacity())
-      flushScratch_ = std::move(batch);
   }
 
   bool hasBrokenLinks() const noexcept { return !brokenLinks_.empty(); }

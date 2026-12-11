@@ -111,6 +111,7 @@ private:
     bool retireCalled = false;
   };
   void beginRetire(NodeId id);
+  void enqueueChangedRoles();
   void maintainObjects();
   void maintainStatuses();
   void reconnectBrokenLinks();

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <Lattice/kernel/NodeHandlers.hpp>
-#include <Lattice/kernel/NodeSystem.hpp>
 #include <type_traits>
 #include <utility>
 
@@ -10,35 +9,22 @@ namespace Lattice::detail {
 // Normalize aliases before taking a snapshot so slot replacement/id reuse
 // expires old refs.
 template <class T> Ref<T> reference(NodeSystem &runtime, NodeId id) {
-  const auto object = runtime.query.objectNode(id);
-  const auto type = runtime.blueprints.find<T>();
-  return Ref<T>{object == InvalidNodeId || type == InvalidBlueprintId
-                    ? nullptr
-                    : static_cast<T *>(runtime.query.resolve(object, type)),
-                &runtime, object,
-                object == InvalidNodeId ? 0
-                                        : runtime.registry.generation(object)};
+  const auto info = referenceRaw(runtime, id, typeKey<T>());
+  return Ref<T>{static_cast<T *>(info.ptr), &runtime, info.id, info.generation};
 }
 
 template <class T> T &resolveHandle(Ref<T> ref, NodeSystem &runtime) {
-  if (!ref || ref.runtime() != &runtime || ref.id() == InvalidNodeId)
+  if (!ref || detail::RuntimeAccess::of(ref) != &runtime ||
+      ref.id() == InvalidNodeId)
     throw Exception<NodeSystem>(
         "Composition argument requires a live handle from this runtime");
-  if (!runtime.registry.get(ref.id()) ||
-      runtime.registry.generation(ref.id()) != ref.generation())
-    throw Exception<NodeSystem>("Composition dependency #{} has expired",
-                                ref.id());
-  const auto type = runtime.blueprints.id<T>();
-  auto *current = static_cast<T *>(runtime.query.resolve(ref.id(), type));
-  if (!current || current != ref.get())
-    throw Exception<NodeSystem>(
-        "Composition dependency #{} is no longer available", ref.id());
-  return *current;
+  return *static_cast<T *>(resolveHandleRaw(runtime, ref.id(), ref.generation(),
+                                            ref.get(), typeKey<T>()));
 }
 
 template <class T> T &attach(Ref<T> ref, NodeSystem &runtime, NodeId consumer) {
   auto &object = resolveHandle(ref, runtime);
-  runtime.dependencies.retain(consumer, ref.id());
+  retainDependency(runtime, consumer, ref.id());
   return object;
 }
 
@@ -65,7 +51,8 @@ template <class T> struct CompositionArgument<ObjectBuild<T>> {
 template <class T> struct CompositionArgument<OptionalRef<T>> {
   static T *resolve(OptionalRef<T> value, NodeSystem &runtime,
                     NodeId consumer) {
-    if (value.runtime() && value.runtime() != &runtime)
+    if (detail::RuntimeAccess::of(value) &&
+        detail::RuntimeAccess::of(value) != &runtime)
       throw Exception<NodeSystem>(
           "Optional dependency belongs to another runtime");
     return value ? &attach<T>(value, runtime, consumer) : nullptr;

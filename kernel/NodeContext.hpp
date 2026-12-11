@@ -48,8 +48,6 @@ struct ContextScope {
 
 using ContextRegistry = ObjectRegistry<ContextScope, ContextScopeId, NodeId>;
 
-enum class ContextResolutionState : uint8_t { Missing, Resolved, Ambiguous };
-
 struct ContextResolution {
   ContextResolutionState state = ContextResolutionState::Missing;
   NodeId target = InvalidNodeId;

@@ -17,7 +17,8 @@ namespace detail {
 template <class T, class Get>
 void exportTable(const ObjectBuild<T> &owner, Get getTable) {
   auto object = owner.ref();
-  ::NodeBuild node{object.id(), *object.runtime()};
+  auto &runtime = *detail::RuntimeAccess::of(object);
+  ::NodeBuild node{object.id(), runtime};
   node.action("view", [object, getTable](ActionContext &context) {
     const Table &self = getTable(*object);
     context.present(self);
@@ -32,11 +33,14 @@ void exportTable(const ObjectBuild<T> &owner, Get getTable) {
     columns.reserve(self.columns());
     for (size_t index = 0; index < self.columns(); ++index) {
       const ColumnView column = self.column(index);
-      columns.push_back(
-          Object{{"name", Value{std::string(column.name())}},
-                 {"type", Value{std::string(column.type().name)}},
-                 {"readable", Value{self.columnReadable(index)}},
-                 {"editable", Value{self.columnEditable(index)}}});
+      const std::string_view unit = self.columnUnit(index);
+      Object entry{{"name", Value{std::string(column.name())}},
+                   {"type", Value{std::string(column.type().name)}},
+                   {"readable", Value{self.columnReadable(index)}},
+                   {"editable", Value{self.columnEditable(index)}}};
+      if (!unit.empty())
+        entry.emplace("unit", Value{std::string(unit)});
+      columns.push_back(Value{std::move(entry)});
     }
     context.emit(Value{std::move(columns)});
   });
@@ -64,7 +68,8 @@ void exportTable(const ObjectBuild<T> &owner, Get getTable) {
           throw Exception<Table>("Row {} is out of range [0, {})", row,
                                  self.rows());
         const bool readable = self.columnReadable(*index);
-        const bool record = object.runtime()->mutations.recording();
+        const bool record =
+            detail::recordingMutations(*detail::RuntimeAccess::of(object));
         Value before =
             record && readable ? self.cell(*index, size_t(row)) : Value{};
         self.set(*index, size_t(row), value);
@@ -86,7 +91,8 @@ void exportTable(const ObjectBuild<T> &owner, Get getTable) {
 /// writes cells as values:
 ///   view                    the table itself (ActionView), for a consumer on
 ///   the owner's thread addRow                  a new row, its index columns
-///   [{name, type, readable, editable}] rows(first, count)      {total, rows:
+///   [{name, type, readable, editable, unit?}] rows(first, count)      {total,
+///   rows:
 ///   [[cell…]…]}; a cell without a value form is null set(row, column, value) a
 ///   cell from a value (Table::set)
 template <std::derived_from<Table> T>

@@ -396,17 +396,25 @@ size_t NodeOps::collectRetired() {
   return collected;
 }
 
-void NodeOps::maintain() {
-  nodeSystem_.exports.flushChanged();
-  maintainObjects();
-  maintainStatuses();
-  // A Context change reconfigures only the branches whose configure read that
-  // role; tree changes were marked when they happened.
+void NodeOps::enqueueChangedRoles() {
   for (const RoleId role : nodeSystem_.context.changedRoles())
     for (const auto &[observer, observed] : roleObservations_)
       if (observed == role &&
           std::ranges::find(dirty_, observer) == dirty_.end())
         dirty_.push_back(observer);
+}
+
+void NodeOps::maintain() {
+  nodeSystem_.exports.flushChanged();
+  // Reconfigure any slot/tree/Context changes made before maintain() so
+  // onMaintain callbacks never read stale pointers to destroyed objects.
+  enqueueChangedRoles();
+  reconfigure();
+  maintainObjects();
+  maintainStatuses();
+  // A Context change reconfigures only the branches whose configure read that
+  // role; tree changes were marked when they happened.
+  enqueueChangedRoles();
   // Before destruction: configured objects drop retiring nodes while they still
   // live.
   reconfigure();

@@ -6,8 +6,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include <Lattice/kernel/Blueprints.hpp>
 #include <Lattice/kernel/Consts.hpp>
 #include <Lattice/kernel/DLLoader.hpp>
+#include <Lattice/kernel/DynamicLibrary.hpp>
 #include <Lattice/kernel/PackageCandidate.hpp>
 #include <Lattice/kernel/Visibility.hpp>
 

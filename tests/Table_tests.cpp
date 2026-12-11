@@ -411,4 +411,90 @@ TEST(Table_NonFlatAdapterAndExportTableOverload, RuntimeFixture,
   mutations.unobserve(token);
 }
 
+TEST(Table_ColumnUnitsAndStamp, RuntimeFixture,
+     "Table::columnUnit и Table::stamp должны иметь дефолты на базовом "
+     "контракте, поддерживаться в BasicTable и отдаваться через "
+     "exportTable::columns.") {
+  struct MinimalTable final : Table {
+    double v = 0.0;
+    size_t rows() const noexcept override { return 1; }
+    size_t columns() const noexcept override { return 1; }
+    ColumnView column(size_t index) const override {
+      if (index != 0)
+        throw Exception<MinimalTable>("out of range");
+      return {"value", tableType<double>(), &v, 1, sizeof(double)};
+    }
+    void resize(size_t) override {}
+
+  protected:
+    void *mutableElement(size_t, size_t) override { return &v; }
+  };
+
+  MinimalTable minimal;
+  const Table &minimalView = minimal;
+  REQUIRE(minimalView.columnUnit(0).empty());
+  REQUIRE(minimalView.stamp() == 0);
+
+  auto root = fixture.build(fixture.root);
+  auto built = root.emplace<BasicTable, Table>("metrics");
+  exportTable(built);
+
+  const uint64_t initialStamp = built->stamp();
+  REQUIRE(initialStamp != 0);
+
+  built->addColumn<double>("time", "ms");
+  const uint64_t afterTimeCol = built->stamp();
+  REQUIRE(afterTimeCol != initialStamp);
+  REQUIRE(built->columnUnit(0) == "ms");
+
+  built->addColumn<double>("ratio");
+  const uint64_t afterRatioCol = built->stamp();
+  REQUIRE(afterRatioCol != afterTimeCol);
+  REQUIRE(built->columnUnit(1).empty());
+
+  built->setColumnUnit(1, "%");
+  const uint64_t afterUnitIndex = built->stamp();
+  REQUIRE(afterUnitIndex != afterRatioCol);
+  REQUIRE(built->columnUnit(1) == "%");
+
+  built->setColumnUnit("time", "us");
+  const uint64_t afterUnitName = built->stamp();
+  REQUIRE(afterUnitName != afterUnitIndex);
+  REQUIRE(built->columnUnit(0) == "us");
+
+  REQUIRE(throws([&] { (void)built->columnUnit(2); }));
+  REQUIRE(throws([&] { built->setColumnUnit(2, "s"); }));
+  REQUIRE(throws([&] { built->setColumnUnit("missing", "s"); }));
+
+  built->resize(1);
+  const uint64_t afterResize = built->stamp();
+  REQUIRE(afterResize != afterUnitName);
+
+  static_cast<Table &>(*built).addRow(1.5, 50.0);
+  const uint64_t afterAddRow = built->stamp();
+  REQUIRE(afterAddRow != afterResize);
+
+  built->set(1, 1, Value{75.0});
+  const uint64_t afterSet = built->stamp();
+  REQUIRE(afterSet != afterAddRow);
+
+  auto span = built->values<double>("time");
+  const uint64_t afterValues = built->stamp();
+  REQUIRE(afterValues != afterSet);
+  span[0] = 2.0;
+
+  built->setColumnUnit(1, "");
+  auto &exports = fixture.run_ctx.nodes.exports;
+  ActionContext ctx{built.id()};
+  exports.invoke(exports.find(built.id(), "columns"), ctx, {});
+  const auto cols = std::get<Value>(ctx.output().front()).get<Array>();
+  REQUIRE(cols.size() == 2);
+  const auto &col0 = cols[0].get<Object>();
+  const auto &col1 = cols[1].get<Object>();
+  REQUIRE(col0.at("name").get<std::string>() == "time");
+  REQUIRE(col0.at("unit").get<std::string>() == "us");
+  REQUIRE(col1.at("name").get<std::string>() == "ratio");
+  REQUIRE(!col1.contains("unit"));
+}
+
 } // namespace Lattice

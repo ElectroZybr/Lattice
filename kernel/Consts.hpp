@@ -6,6 +6,13 @@
 namespace Lattice {
 
 enum class NodeKind : uint8_t { Folder, Object, Slot };
+enum class NodeState : uint8_t { Active, Retiring };
+enum class ContextResolutionState : uint8_t { Missing, Resolved, Ambiguous };
+
+struct BlueprintOps {
+  void (*destroy)(void *) = nullptr;
+  void (*deallocate)(void *) = nullptr;
+};
 
 using NodeId = uint32_t;
 using ExportId = uint32_t;

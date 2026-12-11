@@ -5,6 +5,7 @@
 #include <Lattice/kernel/NodeFactory.hpp>
 #include <Lattice/kernel/NodeOps.hpp>
 #include <Lattice/kernel/NodeRegistry.hpp>
+#include <Lattice/kernel/NodeSystem.hpp>
 #include <Lattice/kernel/NodeViews.hpp>
 #include <format>
 #include <lattice-messages/Messages.hpp>

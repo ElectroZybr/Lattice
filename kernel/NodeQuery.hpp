@@ -11,20 +11,18 @@ namespace Lattice {
 class NodeRegistry;
 class Blueprints;
 class NodeContext;
-template <class> class Collection;
 
 class LT_API NodeQuery {
-  template <class> friend class Collection;
   NodeRegistry &registry_;
   Blueprints &blueprints_;
   NodeContext &context_;
-
-  bool provides(NodeId id, BlueprintId api) const;
 
 public:
   NodeQuery(NodeRegistry &registry, Blueprints &blueprints,
             NodeContext &context)
       : registry_(registry), blueprints_(blueprints), context_(context) {}
+
+  bool provides(NodeId id, BlueprintId api) const;
 
   NodeId find(NodeId from, BlueprintId api,
               std::string_view instance = DefaultInstanceName) const;

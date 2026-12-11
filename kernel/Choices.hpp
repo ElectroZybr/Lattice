@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <Lattice/kernel/Consts.hpp>
+#include <Lattice/kernel/ExportTypes.hpp>
 #include <Lattice/kernel/Exports.hpp>
 #include <Lattice/kernel/Visibility.hpp>
 #include <lattice-tools/Exception.hpp>
@@ -12,33 +13,6 @@
 namespace Lattice {
 
 class NodeSystem;
-
-/**
- * Someone needs what is not chosen: an empty slot with several implementations,
- * an ambiguous Context role. The outermost composition catches it: the branch
- * waits for the choice (Choices::pending) and is composed again once it is
- * made.
- */
-class LT_API ChoiceRequired : public ExceptionBase {
-public:
-  ChoiceRequired(NodeId owner, std::string name, ExportId param,
-                 std::vector<std::string> options);
-  ~ChoiceRequired() override;
-
-  NodeId owner;     // the node whose param makes the choice
-  std::string name; // the param's name
-  ExportId param;
-  std::vector<std::string> options;
-};
-
-/// A choice something waits for, as tools show it: a pending branch, or a param
-/// that asks.
-struct PendingChoice {
-  NodeId branch = InvalidNodeId;    // the branch, or the param's owner
-  ExportId param = InvalidExportId; // write it to make the choice
-  std::string name;
-  std::vector<std::string> options;
-};
 
 /**
  * Choice params: `device = gpu ∈ {cpu, gpu}` for a Context role, `renderer =

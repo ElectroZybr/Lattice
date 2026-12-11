@@ -8,7 +8,6 @@
 #include <vector>
 
 #include <Lattice/kernel/Consts.hpp>
-#include <Lattice/kernel/Node.hpp>
 #include <Lattice/kernel/Visibility.hpp>
 
 namespace Lattice {

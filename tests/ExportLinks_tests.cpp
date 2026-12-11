@@ -334,17 +334,18 @@ TEST(ExportLinks_VectorComponent, RuntimeFixture,
   (void)v2Id;
 }
 
-TEST(ExportLinks_MarkChangedAndFlush, RuntimeFixture,
-     "markChanged с фонового потока и flushChanged в maintain доставляют "
+TEST(ExportLinks_WatchedRevisionAndFlush, RuntimeFixture,
+     "Revision с фонового потока и flushChanged в maintain доставляют "
      "Follow наблюдателям и ссылкам.") {
   std::atomic<int64_t> counter{0};
+  Revision rev;
   double follower = -1.0;
   auto root = fixture.build(fixture.root);
   auto &exports = fixture.run_ctx.nodes.exports;
-  const ExportId counterId = exports.accessor<int64_t>(
-      root.id(), "counter",
-      [&] { return counter.load(std::memory_order_acquire); },
-      [](const int64_t &) -> ParamResult { return {}; });
+  const ExportId counterId =
+      root.param("counter",
+                 [&] { return counter.load(std::memory_order_acquire); })
+          .watch(rev);
   const ExportId followerId = root.param("follower", follower);
   REQUIRE(exports.link(followerId, counterId));
   REQUIRE(follower == 0.0);
@@ -362,7 +363,7 @@ TEST(ExportLinks_MarkChangedAndFlush, RuntimeFixture,
   std::thread worker([&] {
     for (int i = 1; i <= 5; ++i) {
       counter.store(i, std::memory_order_release);
-      exports.markChanged(counterId);
+      rev.bump();
     }
   });
   worker.join();
