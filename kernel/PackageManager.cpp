@@ -140,9 +140,11 @@ parseManifestFile(const std::filesystem::path &file) {
         manifest.lifecycle = (val == "restart" || val == "restart_required")
                                  ? PackageLifecycle::RestartRequired
                                  : PackageLifecycle::Hot;
-      else if (key == "enabled")
+      else if (key == "enabled") {
         manifest.defaultEnabled =
             (val != "false" && val != "0" && val != "off");
+        manifest.explicitDisabled = !manifest.defaultEnabled;
+      }
     } else if (section == "dependencies") {
       if (!key.empty())
         manifest.dependencies.push_back({key, VersionRange::parse(val)});
@@ -265,8 +267,8 @@ bool PackageManager::registerLibraryFile(const std::filesystem::path &file) {
   candidate.path = file.parent_path();
   candidate.libraryPath = file;
   candidate.manifest = manifestOf(*package, hasCompose);
-  candidate.enabled = true;
-  candidate.status = LoadStatus::NonChecked;
+  candidate.enabled = false;
+  candidate.status = LoadStatus::Disabled;
 
   const std::string id = candidate.manifest.id;
   const Version version = candidate.manifest.version;
@@ -319,7 +321,15 @@ size_t PackageManager::discover(const std::filesystem::path &path) {
 
 // A directory is a package itself or contains packages one level below.
 void PackageManager::scanDirectory(std::filesystem::path path) {
+  std::vector<std::string> known = ids();
   discover(path);
+  for (const auto &id : ids()) {
+    if (std::ranges::find(known, id) == known.end()) {
+      const auto *candidate = findCandidate(id);
+      if (candidate && !candidate->manifest.explicitDisabled)
+        configureCandidate(id, true);
+    }
+  }
 }
 
 size_t PackageManager::rescan() {
@@ -610,6 +620,7 @@ bool PackageManager::loadPackage(PackageCandidate *candidate) {
     candidate->manifest.lifecycle = PackageLifecycle::RestartRequired;
 
   candidate->manifest.hasComposition = (compose != nullptr);
+  candidate->manifest.autoStart = package->autoStart;
   candidate->manifest.implementations.assign(package->implementations.begin(),
                                              package->implementations.end());
   candidate->manifest.providedImplementations.clear();

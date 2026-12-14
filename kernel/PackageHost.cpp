@@ -1,9 +1,10 @@
+#include <Lattice/kernel/FileExports.hpp>
 #include <Lattice/kernel/NodeSystem.hpp>
 #include <Lattice/kernel/NodeViews.hpp>
-#include <Lattice/kernel/ObjectBlueprint.hpp>
 #include <Lattice/kernel/PackageHost.hpp>
 #include <Lattice/kernel/PackageManager.hpp>
 #include <lattice-tools/Exception.hpp>
+#include <lattice-tools/FileSet.hpp>
 
 #include <algorithm>
 #include <format>
@@ -14,40 +15,30 @@ namespace {
 
 using Error = Exception<PackageHost>;
 
-template <class T, class... Args>
-NodeId emplacePlain(NodeSystem &nodes, NodeId parent, std::string_view typeName,
-                    std::string_view instance, Args &&...args) {
-  const BlueprintId type = [&] {
-    if (const BlueprintId existing = nodes.blueprints.find(typeName);
-        existing != InvalidBlueprintId)
-      return existing;
-    return detail::ensureObject<T>(nodes.blueprints, typeName);
-  }();
-  auto arguments = std::forward_as_tuple(std::forward<Args>(args)...);
-  struct Context {
-    decltype(arguments) &values;
-  } ctx{arguments};
-  return nodes.factory.emplace(
-      parent, type, instance,
-      [](void *storage, NodeId, void *opaque) {
-        auto &context = *static_cast<Context *>(opaque);
-        std::apply(
-            [&](auto &&...values) {
-              std::construct_at(static_cast<T *>(storage),
-                                std::forward<decltype(values)>(values)...);
-            },
-            std::move(context.values));
-      },
-      &ctx, detail::objectOps<T>(), /*candidate=*/false);
+std::filesystem::path packageSourcePath(const PackageCandidate &candidate) {
+  return candidate.libraryPath.empty() ? candidate.path : candidate.libraryPath;
 }
 
 } // namespace
 
 PackageHost::PackageHost(NodeSystem &nodes, PackageManager &manager,
-                         NodeId root, const NodeId *hostBranch)
-    : nodes_(nodes), manager_(manager), root_(root), hostBranch_(hostBranch) {
+                         NodeId root, const NodeId *hostBranch,
+                         bool protectHost)
+    : nodes_(nodes), manager_(manager), root_(root), hostBranch_(hostBranch),
+      protectHost_(protectHost) {
   nodes_.packages = &manager_;
-  packagesNode_ = emplacePlain<PackagesRoot>(nodes_, root_, "Packages", "");
+
+  ::NodeBuild rootBuild{root_, nodes_};
+  auto set = rootBuild.emplace<FileSet>(
+      "Packages",
+      std::vector<std::string>{std::string(DynamicLibrary::extension())},
+      [this](const std::filesystem::path &file, bool enabled) {
+        return onToggle(file, enabled);
+      },
+      /*autoIndex=*/false);
+  packagesNode_ = set.id();
+  fileSet_ = set.get();
+  nodes_.ops.bindStatus(packagesNode_, status_);
 
   ::NodeBuild build{packagesNode_, nodes_};
   build.action("list",
@@ -95,6 +86,7 @@ PackageHost::PackageHost(NodeSystem &nodes, PackageManager &manager,
       },
       {"id", "cascade"});
 
+  exportFileSet(set);
   nodes_.ops.onMaintain(packagesNode_, [this](void *) { sync(); });
   sync();
 }
@@ -105,7 +97,7 @@ PackageHost::~PackageHost() {
 }
 
 PackagesView PackageHost::view() const {
-  return PackagesView{nodes_, &manager_, protectedHost()};
+  return PackagesView{nodes_, &manager_, currentHost()};
 }
 
 Value PackageHost::listValue() const {
@@ -124,119 +116,120 @@ Value PackageHost::infoValue(std::string_view id) const {
   return PackagesView::toValue(*found);
 }
 
-void PackageHost::ensurePackageNode(const std::string &id) {
-  if (auto it = entryNodes_.find(id);
-      it != entryNodes_.end() && nodes_.registry.get(it->second))
-    return;
+ParamResult PackageHost::onToggle(const std::filesystem::path &file,
+                                  bool enabled) {
+  std::string id;
+  if (const auto pit = pathToId_.find(file); pit != pathToId_.end()) {
+    id = pit->second;
+  } else {
+    for (const auto &candidateId : manager_.ids()) {
+      const auto *candidate = manager_.findCandidate(candidateId);
+      if (candidate && packageSourcePath(*candidate) == file) {
+        id = candidateId;
+        break;
+      }
+    }
+  }
+  if (id.empty())
+    return reject(ParamError::Invalid, "Unknown package");
 
-  const NodeId nodeId =
-      emplacePlain<PackageEntry>(nodes_, packagesNode_, "Package", id, id);
-  entryNodes_[id] = nodeId;
-  if (entryType_ == InvalidBlueprintId)
-    entryType_ = nodes_.blueprints.find("Package");
-
-  auto *entry =
-      static_cast<PackageEntry *>(nodes_.factory.resolve(nodeId, entryType_));
-  nodes_.ops.bindStatus(nodeId, entry->status);
-  if (const auto *candidate = manager_.findCandidate(id))
-    entry->enabled = candidate->enabled;
-
-  ::NodeBuild build{nodeId, nodes_};
-  build.param("enabled", entry->enabled)
-      .setter([this, id, entry](const bool &value) -> ParamResult {
-        try {
-          if (value) {
-            std::vector<std::string> loaded;
-            manager_.enable(id, false, &loaded);
-            sync();
-            if (!loaded.empty() && onEnabled_) {
-              onEnabled_(loaded);
-              sync();
-            }
-          } else {
-            manager_.unload(id, false, protectedHost());
-            sync();
-          }
-          if (const auto *updated = manager_.findCandidate(id))
-            entry->enabled = updated->enabled;
-          return {};
-        } catch (const std::exception &error) {
-          return reject(ParamError::Invalid, error.what());
-        }
-      });
-  build.action("info", [this, id](ActionContext &context) {
-    context.emit(infoValue(id));
-  });
+  try {
+    if (enabled) {
+      std::vector<std::string> loaded;
+      manager_.enable(id, false, &loaded);
+      sync();
+      if (!loaded.empty() && onEnabled_) {
+        onEnabled_(loaded);
+        sync();
+      }
+    } else {
+      manager_.unload(id, false, protectedHost());
+      sync();
+    }
+    return {};
+  } catch (const std::exception &error) {
+    return reject(ParamError::Invalid, error.what());
+  }
 }
 
-void PackageHost::updatePackageStatus(const std::string &id) {
-  auto it = entryNodes_.find(id);
-  if (it == entryNodes_.end() || !nodes_.registry.get(it->second))
-    return;
+void PackageHost::updateStatus() {
+  size_t loaded = 0;
+  size_t total = 0;
+  std::string failedDetail;
+  std::string pendingDetail;
 
-  const auto *candidate = manager_.findCandidate(id);
-  if (!candidate)
-    return;
-
-  auto *entry = entryType_ != InvalidBlueprintId
-                    ? static_cast<PackageEntry *>(
-                          nodes_.factory.resolve(it->second, entryType_))
-                    : nullptr;
-  if (!entry)
-    return;
-
-  entry->enabled = candidate->enabled;
-  Status::State targetState = Status::State::Offline;
-  std::string detail;
-
-  const bool pendingRestart =
-      candidate->manifest.lifecycle == PackageLifecycle::RestartRequired &&
-      candidate->enabled != (candidate->status == LoadStatus::Loaded);
-
-  if (pendingRestart) {
-    targetState = Status::State::Connecting;
-    detail = "restart required";
-  } else
+  for (const auto &id : manager_.ids()) {
+    const auto *candidate = manager_.findCandidate(id);
+    if (!candidate)
+      continue;
+    ++total;
+    if (candidate->manifest.lifecycle == PackageLifecycle::RestartRequired &&
+        candidate->enabled != (candidate->status == LoadStatus::Loaded)) {
+      if (pendingDetail.empty())
+        pendingDetail = "restart required";
+    }
     switch (candidate->status) {
     case LoadStatus::Loaded:
-      targetState = Status::State::Ready;
-      detail = "v" + candidate->manifest.version.str();
-      break;
-    case LoadStatus::Disabled:
-    case LoadStatus::NonChecked:
-    case LoadStatus::Valid:
-    case LoadStatus::Queued:
-      targetState = Status::State::Offline;
-      detail = std::string(loadStatusName(candidate->status));
+      ++loaded;
       break;
     case LoadStatus::Unloading:
-      targetState = Status::State::Connecting;
-      detail = "unloading";
+      if (pendingDetail.empty())
+        pendingDetail = "unloading";
       break;
     case LoadStatus::MissingDependency:
     case LoadStatus::IncompatibleVersion:
     case LoadStatus::DependencyCycle:
     case LoadStatus::Failed:
-      targetState = Status::State::Failed;
-      detail = candidate->diagnostic.message.empty()
-                   ? std::string(loadStatusName(candidate->status))
-                   : candidate->diagnostic.message;
+      if (failedDetail.empty()) {
+        failedDetail =
+            candidate->diagnostic.message.empty()
+                ? std::format("{}: {}", id, loadStatusName(candidate->status))
+                : std::format("{}: {}", id, candidate->diagnostic.message);
+      }
+      break;
+    default:
       break;
     }
+  }
 
-  const auto current = entry->status.read();
+  Status::State targetState = Status::State::Ready;
+  std::string detail;
+  if (!failedDetail.empty()) {
+    targetState = Status::State::Failed;
+    detail = std::move(failedDetail);
+  } else if (!pendingDetail.empty()) {
+    targetState = Status::State::Connecting;
+    detail = std::move(pendingDetail);
+  } else {
+    detail = std::format("{}/{} loaded", loaded, total);
+  }
+
+  const auto current = status_.read();
   if (current.state != targetState || current.detail != detail)
-    entry->status.set(targetState, detail);
+    status_.set(targetState, detail);
 }
 
 void PackageHost::sync() {
-  if (!nodes_.registry.get(packagesNode_))
+  if (!nodes_.registry.get(packagesNode_) || !fileSet_)
     return;
 
+  std::map<std::string, std::filesystem::path> sources;
   for (const auto &id : manager_.ids()) {
-    ensurePackageNode(id);
-    updatePackageStatus(id);
+    if (const auto *candidate = manager_.findCandidate(id))
+      sources.emplace(id, packageSourcePath(*candidate));
   }
+  if (sources != lastSources_) {
+    lastSources_ = sources;
+    pathToId_.clear();
+    for (const auto &[pkgId, src] : lastSources_)
+      pathToId_.try_emplace(src, pkgId);
+    fileSet_->setSources(std::move(sources));
+  }
+  for (const auto &id : manager_.ids()) {
+    if (const auto *candidate = manager_.findCandidate(id))
+      fileSet_->syncEnabled(id, candidate->enabled);
+  }
+  updateStatus();
 }
 
 } // namespace Lattice

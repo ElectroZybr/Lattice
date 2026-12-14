@@ -176,49 +176,65 @@ public:
 
       applyOverrides(overrides);
 
-      NodeId hostServiceNode = InvalidNodeId;
-      { // запуск сервисов
-        MessageScope scope(tag, "System start");
-        std::vector<NodeId> hostServices;
+      auto findActiveHost = [&]() -> NodeId {
+        std::vector<NodeId> hosts;
         for (NodeId id : run_ctx.nodes.ops.services(root)) {
-          auto *service = resolveService(id);
-          if (!service)
+          const auto *node = run_ctx.nodes.registry.get(id);
+          if (!node || node->state == NodeState::Retiring)
             continue;
-          if (service->launch() == ServiceLaunch::Host) {
-            hostServices.push_back(id);
-          } else if (!service->running()) {
-            service->start();
-            Message::info(tag, "Started service '{}'",
-                          run_ctx.nodes.ops.stringPath(id));
-          }
+          auto *service = resolveService(id);
+          if (service && service->launch() == ServiceLaunch::Host)
+            hosts.push_back(id);
         }
-        if (hostServices.size() > 1) {
+        if (hosts.size() > 1) {
           std::string list;
-          for (NodeId id : hostServices)
+          for (NodeId id : hosts)
             list += "\n- " + run_ctx.nodes.ops.stringPath(id);
           throw Exception<Runtime>("Multiple host services active; keep one:{}",
                                    list);
         }
-        if (!hostServices.empty()) {
-          hostServiceNode = hostServices.front();
-          host = hostServiceNode;
-          Message::info(tag, "Host service '{}'",
-                        run_ctx.nodes.ops.stringPath(hostServiceNode));
+        return hosts.empty() ? InvalidNodeId : hosts.front();
+      };
+
+      { // запуск сервисов
+        MessageScope scope(tag, "System start");
+        for (NodeId id : run_ctx.nodes.ops.services(root)) {
+          auto *service = resolveService(id);
+          if (!service || service->launch() == ServiceLaunch::Host ||
+              service->running())
+            continue;
+          service->start();
+          Message::info(tag, "Started service '{}'",
+                        run_ctx.nodes.ops.stringPath(id));
         }
+        (void)findActiveHost();
         scope.finish("Start finished");
       }
 
-      if (hostServiceNode != InvalidNodeId) {
-        auto *service = resolveService(hostServiceNode);
-        if (!service)
-          throw Exception<Runtime>("Host service is no longer active");
-        service->enter(run_ctx.nodes.ops, [] { return interrupted != 0; });
+      while (running && !interrupted) {
         run_ctx.nodes.ops.maintain();
-      } else {
-        while (running && !interrupted) {
+        packageManager.finishUnloads();
+        if (const NodeId nextHost = findActiveHost();
+            nextHost != InvalidNodeId) {
+          host = nextHost;
+          const uint64_t hostGen = run_ctx.nodes.registry.generation(host);
+          Message::info(tag, "Host service '{}'",
+                        run_ctx.nodes.ops.stringPath(host));
+          if (auto *service = resolveService(host))
+            service->enter(run_ctx.nodes.ops, [] { return interrupted != 0; });
+          const auto *hostNode = run_ctx.nodes.registry.get(host);
+          const bool hostRetired =
+              !hostNode || run_ctx.nodes.registry.generation(host) != hostGen ||
+              hostNode->state == NodeState::Retiring;
+          host = InvalidNodeId;
           run_ctx.nodes.ops.maintain();
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          packageManager.finishUnloads();
+          packageHost->sync();
+          if (!hostRetired)
+            running = false;
+          continue;
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
       }
       stopAll();
       return 0;
@@ -309,12 +325,7 @@ private:
         }
       }
       if (auto *service = branchService(branch)) {
-        if (service->launch() == ServiceLaunch::Host) {
-          Message::warning(
-              tag,
-              "Host service '{}' cannot take the main thread after startup",
-              run_ctx.nodes.ops.stringPath(branch));
-        } else {
+        if (service->launch() != ServiceLaunch::Host) {
           service->start();
           Message::info(tag, "Started service '{}{}'", blueprint,
                         name.empty() ? std::string{}
@@ -455,8 +466,8 @@ private:
           trim(comma == std::string_view::npos ? raw.substr(pos)
                                                : raw.substr(pos, comma - pos));
       float component = 0.0f;
-      const auto [end, ec] =
-          Lattice::fromChars(token.data(), token.data() + token.size(), component);
+      const auto [end, ec] = Lattice::fromChars(
+          token.data(), token.data() + token.size(), component);
       if (ec != std::errc{} || end != token.data() + token.size() ||
           !std::isfinite(component))
         throw Exception<Runtime>("Invalid vector component '{}' for '{}'",
@@ -549,14 +560,8 @@ private:
       auto *service = resolveService(id);
       if (!service || service->running())
         continue;
-      if (service->launch() == ServiceLaunch::Host) {
-        if (id != host)
-          Message::warning(
-              tag,
-              "Host service '{}' cannot take the main thread after startup",
-              run_ctx.nodes.ops.stringPath(id));
+      if (service->launch() == ServiceLaunch::Host)
         continue;
-      }
       service->start();
       Message::info(tag, "Started service '{}'",
                     run_ctx.nodes.ops.stringPath(id));

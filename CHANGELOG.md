@@ -4,6 +4,12 @@
 
 ## Не выпущено
 
+- **сломано** `Lattice::FileVariants` в `lattice-tools/FileVariants.hpp` больше не принимает `name` (имя задаёт узел дерева) и хранит индекс источников `setSources` / `choose` / `selectedPath`; добавлен заголовочный `Lattice::FileSet` в `lattice-tools/FileSet.hpp`.
+- **добавлено** `Lattice::exportFileVariants` и `Lattice::exportFileSet` в `<Lattice/Composition.hpp>` (`kernel/FileExports.hpp`), а также `Exports::notifyDerived` для мгновенного уведомления производных параметров.
+- **добавлено** Динамические прокси-экспорты (`NodeBuild::allowAliases()`, `addAlias`, `ExportsView::{allowsAliases,isAlias,addAlias,removeAlias}`, `ExportLink::boundArgs`) с поддержкой компонентных ссылок, переподключения в `maintain()` и частичного применения аргументов.
+- **сломано** `PackageHost` публикует плоский `FileSet` `Packages/<id>` и агрегированный статус вместо дочерних узлов `Package:<id>`; `PackageManager::discover` оставляет пакеты выключенными по умолчанию до явного включения или `loadStartup`, а `Runtime` поддерживает смену `ServiceLaunch::Host` при переключении пакетов.
+- **добавлено** Поле `Package::autoStart` (`true` по умолчанию, дублируется в `PackageManifest::autoStart`) — признак, поднимать ли корневую ветку пакета автоматически при загрузке.
+
 ## 2.0.0 — 2026-12-11
 
 ### Что менять у себя

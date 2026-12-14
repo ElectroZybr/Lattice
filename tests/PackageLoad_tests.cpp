@@ -123,6 +123,8 @@ TEST(Package_Consumer, RuntimeFixture,
 
   REQUIRE(provider->library != nullptr);
   REQUIRE(consumer->library != nullptr);
+  REQUIRE(consumer->manifest.autoStart);
+  REQUIRE(consumer->manifest.autoStart);
 }
 
 TEST(Package_NoCompose, RuntimeFixture,
@@ -202,7 +204,7 @@ TEST(Package_DependencyLoad, RuntimeFixture,
 
   REQUIRE(provider->library != nullptr);
   REQUIRE(consumer->library != nullptr);
-
+  REQUIRE(consumer->manifest.autoStart);
   REQUIRE(fixture.packageManager.queue()[0] == provider);
   REQUIRE(fixture.packageManager.queue()[1] == consumer);
 }
@@ -221,6 +223,8 @@ TEST(Package_MetadataIsTyped, RuntimeFixture,
   auto *consumer = fixture.packageManager.findCandidate("Consumer");
   REQUIRE(consumer);
   REQUIRE(consumer->manifest.version == (Version{1, 0, 0}));
+  REQUIRE(consumer->manifest.autoStart);
+  REQUIRE(Package{}.autoStart);
   REQUIRE(consumer->manifest.kernelApi == kernelApi);
   REQUIRE(consumer->manifest.dependencies.size() == 1);
   REQUIRE(consumer->manifest.dependencies[0].id == "Provider");
@@ -269,7 +273,8 @@ TEST(Package_ManifestDataOnlyAndDisabled, RuntimeFixture,
                 "author = \"ElectroZybr\"\n"
                 "license = \"MIT\"\n"
                 "homepage = \"https://latticelab.dev/datapack\"\n"
-                "version = \"1.2.3\"\n");
+                "version = \"1.2.3\"\n"
+                "enabled = true\n");
 
   const std::filesystem::path srcLib =
       std::filesystem::path(LATTICE_TEST_PACKAGES) / "Empty" /
@@ -502,24 +507,26 @@ TEST(Package_AsyncUnloadCompletesInMaintain, RuntimeFixture,
 }
 
 TEST(Package_HostAndViewExportsAndConfigParam, RuntimeFixture,
-     "PackageHost публикует Packages и Package:<id>, даёт PackagesView, "
-     "list/info/rescan и параметр enabled.") {
+     "PackageHost публикует Packages как FileSet, даёт PackagesView, "
+     "list/info/rescan и bool-параметры пакетов.") {
   TempDir dir("host");
   writeTextFile(dir.path / "Alpha" / "package.toml", "id = \"Alpha\"\n"
                                                      "name = \"Alpha Pack\"\n"
                                                      "version = \"0.5.0\"\n");
 
-  fixture.packageManager.discover(dir.path);
-  fixture.packageManager.discover(std::string(LATTICE_TEST_PACKAGES) +
-                                  "/Provider");
-  fixture.packageManager.discover(std::string(LATTICE_TEST_PACKAGES) +
-                                  "/Consumer");
+  fixture.packageManager.scanDirectory(dir.path);
+  fixture.packageManager.scanDirectory(std::string(LATTICE_TEST_PACKAGES) +
+                                       "/Provider");
+  fixture.packageManager.scanDirectory(std::string(LATTICE_TEST_PACKAGES) +
+                                       "/Consumer");
   fixture.packageManager.checkCandidates();
   fixture.packageManager.loadCandidates();
 
   PackageHost host(fixture.run_ctx.nodes, fixture.packageManager, fixture.root);
 
-  // No spurious choice param and no branch-lifecycle duplicates on Packages.
+  // No child Package nodes and no spurious choice param or branch-lifecycle
+  // duplicates on Packages.
+  REQUIRE(fixture.run_ctx.nodes.registry.children(host.node()).empty());
   REQUIRE(fixture.run_ctx.nodes.exports.find(host.node(), "package") ==
           InvalidExportId);
   REQUIRE(fixture.run_ctx.nodes.exports.find(host.node(), "start") ==
@@ -561,24 +568,18 @@ TEST(Package_HostAndViewExportsAndConfigParam, RuntimeFixture,
   fixture.run_ctx.nodes.ops.maintain();
   REQUIRE(fixture.run_ctx.nodes.registry.get(branch) == nullptr);
 
-  // Config-compatible `enabled` param on Package:<id> rejects breaking
-  // dependencies, accepts valid disable/enable.
+  // Flat FileSet bool exports directly on Packages reject breaking
+  // dependencies and update `paths` + aggregated status.
   ExportsView exportsView{fixture.run_ctx.nodes};
-  const BlueprintId packageBp = fixture.run_ctx.blueprints.find("Package");
-  REQUIRE(packageBp != InvalidBlueprintId);
-  const NodeId providerEntry =
-      fixture.run_ctx.nodes.registry.find("Provider", host.node(), packageBp);
-  const NodeId consumerEntry =
-      fixture.run_ctx.nodes.registry.find("Consumer", host.node(), packageBp);
-  REQUIRE(providerEntry != InvalidNodeId);
-  REQUIRE(consumerEntry != InvalidNodeId);
-
-  const ExportId providerEnabled =
-      fixture.run_ctx.nodes.exports.find(providerEntry, "enabled");
-  const ExportId consumerEnabled =
-      fixture.run_ctx.nodes.exports.find(consumerEntry, "enabled");
+  auto &rawExports = fixture.run_ctx.nodes.exports;
+  const ExportId providerEnabled = rawExports.find(host.node(), "Provider");
+  const ExportId consumerEnabled = rawExports.find(host.node(), "Consumer");
+  const ExportId pathsId = rawExports.find(host.node(), "paths");
   REQUIRE(providerEnabled != InvalidExportId);
   REQUIRE(consumerEnabled != InvalidExportId);
+  REQUIRE(pathsId != InvalidExportId);
+  REQUIRE(rawExports.value<bool>(providerEnabled) == true);
+  REQUIRE(rawExports.value(pathsId).require<Array>().size() == 3);
 
   const auto rejected =
       exportsView.set(exportsView.resolveExport(providerEnabled), Value{false});
@@ -597,19 +598,19 @@ TEST(Package_HostAndViewExportsAndConfigParam, RuntimeFixture,
   REQUIRE(disabledProvider);
   REQUIRE(fixture.packageManager.findCandidate("Provider")->status ==
           LoadStatus::Disabled);
+  REQUIRE(rawExports.value(pathsId).require<Array>().size() == 1);
 
-  // Status on Package:Provider reflects Offline when disabled, Ready when
-  // re-enabled.
-  const auto *providerStatus = fixture.run_ctx.nodes.ops.status(providerEntry);
-  REQUIRE(providerStatus != nullptr);
-  REQUIRE(providerStatus->read().state == Status::State::Offline);
+  const auto *hostStatus = fixture.run_ctx.nodes.ops.status(host.node());
+  REQUIRE(hostStatus != nullptr);
+  REQUIRE(hostStatus->read().state == Status::State::Ready);
+  REQUIRE(hostStatus->read().detail == "1/3 loaded");
 
   REQUIRE(
       exportsView.set(exportsView.resolveExport(providerEnabled), Value{true}));
-  REQUIRE(providerStatus->read().state == Status::State::Ready);
+  REQUIRE(hostStatus->read().detail == "2/3 loaded");
 
-  // Rescan picks up newly added package directory and creates its Package:<id>
-  // node.
+  // Rescan picks up newly added package directory and exports its bool param on
+  // Packages without creating child nodes.
   writeTextFile(dir.path / "Beta" / "package.toml", "id = \"Beta\"\n"
                                                     "version = \"0.1.0\"\n");
   const ExportId rescanId =
@@ -617,17 +618,18 @@ TEST(Package_HostAndViewExportsAndConfigParam, RuntimeFixture,
   ActionContext rescanCtx{host.node()};
   fixture.run_ctx.nodes.exports.invoke(rescanId, rescanCtx);
   REQUIRE(fixture.packageManager.findCandidate("Beta") != nullptr);
-  REQUIRE(fixture.run_ctx.nodes.registry.find("Beta", host.node(), packageBp) !=
-          InvalidNodeId);
+  REQUIRE(fixture.run_ctx.nodes.exports.find(host.node(), "Beta") !=
+          InvalidExportId);
+  REQUIRE(fixture.run_ctx.nodes.registry.children(host.node()).empty());
 }
 
 TEST(Package_EnableCallbackAndLifecycleLogs, RuntimeFixture,
      "Включение через PackageHost вызывает onEnabled с загруженными пакетами, "
      "а создание/удаление узлов и пакетов попадают в лог.") {
-  fixture.packageManager.discover(std::string(LATTICE_TEST_PACKAGES) +
-                                  "/Provider");
-  fixture.packageManager.discover(std::string(LATTICE_TEST_PACKAGES) +
-                                  "/Consumer");
+  fixture.packageManager.scanDirectory(std::string(LATTICE_TEST_PACKAGES) +
+                                       "/Provider");
+  fixture.packageManager.scanDirectory(std::string(LATTICE_TEST_PACKAGES) +
+                                       "/Consumer");
   fixture.packageManager.checkCandidates();
   fixture.packageManager.loadCandidates();
 
@@ -720,9 +722,9 @@ TEST(Package_RestartRequiredAndCloseLibrary, RuntimeFixture,
                 "version = \"1.0.0\"\n"
                 "lifecycle = \"restart\"\n");
 
-  fixture.packageManager.discover(dir.path);
-  fixture.packageManager.discover(std::string(LATTICE_TEST_PACKAGES) +
-                                  "/Empty");
+  fixture.packageManager.scanDirectory(dir.path);
+  fixture.packageManager.scanDirectory(std::string(LATTICE_TEST_PACKAGES) +
+                                       "/Empty");
   fixture.packageManager.checkCandidates();
   fixture.packageManager.loadCandidates();
 
@@ -762,9 +764,9 @@ TEST(Package_StartupLoadAllowsRestartRequiredAndEnabledIsParam, RuntimeFixture,
      "loadStartup загружает RestartRequired пакет с зависимостями; enabled у "
      "PackageHost — обычный параметр, не accessor.") {
   TempDir dir("startup");
-  writeTextFile(dir.path / "BootBase" / "package.toml", "id = \"BootBase\"\n"
-                                                        "version = \"1.0.0\"\n"
-                                                        "enabled = false\n");
+  writeTextFile(dir.path / "BootBase" / "package.toml",
+                "id = \"BootBase\"\n"
+                "version = \"1.0.0\"\n");
   writeTextFile(dir.path / "BootMain" / "package.toml",
                 "id = \"BootMain\"\n"
                 "version = \"1.0.0\"\n"
@@ -773,6 +775,17 @@ TEST(Package_StartupLoadAllowsRestartRequiredAndEnabledIsParam, RuntimeFixture,
                 "BootBase = \">=1.0.0 <2.0.0\"\n");
 
   fixture.packageManager.discover(dir.path);
+  fixture.packageManager.discover(std::string(LATTICE_TEST_PACKAGES) +
+                                  "/Empty");
+  fixture.packageManager.checkCandidates();
+  fixture.packageManager.loadCandidates();
+  // Discover leaves all packages disabled until enabled explicitly or via
+  // loadStartup.
+  REQUIRE(fixture.packageManager.findCandidate("BootBase")->status ==
+          LoadStatus::Disabled);
+  REQUIRE(fixture.packageManager.findCandidate("Empty")->status ==
+          LoadStatus::Disabled);
+
   std::vector<std::string> loaded;
   REQUIRE(fixture.packageManager.loadStartup("BootMain", &loaded));
   REQUIRE((loaded == std::vector<std::string>{"BootBase", "BootMain"}));
@@ -781,17 +794,30 @@ TEST(Package_StartupLoadAllowsRestartRequiredAndEnabledIsParam, RuntimeFixture,
   REQUIRE(fixture.packageManager.findCandidate("BootMain")->status ==
           LoadStatus::Loaded);
 
-  PackageHost host(fixture.run_ctx.nodes, fixture.packageManager, fixture.root);
-  const BlueprintId packageBp = fixture.run_ctx.blueprints.find("Package");
-  const NodeId mainEntry =
-      fixture.run_ctx.nodes.registry.find("BootMain", host.node(), packageBp);
-  REQUIRE(mainEntry != InvalidNodeId);
+  NodeId activeHost = fixture.root;
+  PackageHost host(fixture.run_ctx.nodes, fixture.packageManager, fixture.root,
+                   &activeHost);
   const ExportId enabledId =
-      fixture.run_ctx.nodes.exports.find(mainEntry, "enabled");
+      fixture.run_ctx.nodes.exports.find(host.node(), "BootMain");
   REQUIRE(enabledId != InvalidExportId);
   const auto *exportMeta = fixture.run_ctx.nodes.exports.get(enabledId);
   REQUIRE(exportMeta != nullptr);
   REQUIRE(!exportMeta->accessor);
+
+  // Explicit `enabled = false` in package.toml is respected even by
+  // scanDirectory.
+  TempDir explicitOff("explicit_off");
+  writeTextFile(explicitOff.path / "OffPack" / "package.toml",
+                "id = \"OffPack\"\n"
+                "version = \"1.0.0\"\n"
+                "enabled = false\n");
+  fixture.packageManager.scanDirectory(explicitOff.path);
+  fixture.packageManager.checkCandidates();
+  fixture.packageManager.loadCandidates();
+  const auto *offCand = fixture.packageManager.findCandidate("OffPack");
+  REQUIRE(offCand != nullptr);
+  REQUIRE(!offCand->enabled);
+  REQUIRE(offCand->status == LoadStatus::Disabled);
 
   Runtime runtime;
   runtime.bootstrap("BootMain").bootstrapArg("agent");

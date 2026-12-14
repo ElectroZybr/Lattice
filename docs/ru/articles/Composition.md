@@ -420,10 +420,13 @@ counter.param("steps", &Counter::steps).watch(counter->revision); // фонов�
 cli.globalAction("cd", &CLI::changeDirectory, {"path"}); // void(ActionContext&, std::string)
 Lattice::exportTable(atoms);                            // view, addRow, columns, rows, set для Table
 Lattice::exportTable(owner, adapter);                   // те же действия через адаптер std::shared_ptr<Table>
+Lattice::exportFileVariants(style);                     // selected (choices) и read-only path для FileVariants
+Lattice::exportFileSet(snippets);                       // bool-флажки на файл и read-only paths для FileSet
 ```
 
 Вычисляемые параметры (`param(name, getter[, setter[, options]])`) работают и на `ObjectBuild`, и на `NodeBuild`, автоматически уважают `executeOn` объекта и возвращают обычный `ParamBuild` (для `.unit()`, `.locked()`, `.follows()`, `.watch()`).
 Для фоновых счётчиков и вычисляемых параметров реализация может встроить заголовочный `Lattice::Revision` (без runtime) и вызывать `bump()` — в `maintain()` ядро само заметит изменение через `.watch(...)` и уведомит наблюдателей (`ParamChange::Follow`) и последователей без прямого доступа к `Exports`.
+Для файловых наборов в композиции используют `Lattice::exportFileVariants` (одиночный выбор `FileVariants` → `selected`, `path`) и `Lattice::exportFileSet` (множественный выбор `FileSet` → `paths` и синхронизированные `bool`-параметры на каждый источник): при обновлении источников через `setSources` экспорты добавляются и снимаются автоматически.
 
 Метод может принимать `ActionContext&` первым параметром: остальные параметры становятся
 аргументами действия. У каждого аргумента обязательное имя — последний параметр (`{"path"}`),
@@ -555,6 +558,29 @@ view.link(reload, "/Graphics/main/rebuild");            // действие: в�
   вызов без ссылок не медленнее (`Lattice.bench Exports`): действие-ссылка подменяет функцию своего слота, проверки
   на пути вызова нет.
 
+### Динамические алиасы (прокси-экспорты)
+
+Если узел явно разрешает динамические алиасы в композиции (`branch.allowAliases()`), на нём можно
+создавать прокси-экспорты без собственного хранения через `ExportsView::addAlias(owner, name, targetPath, boundArgs)`
+и снимать через `removeAlias(id)` (проверка: `allowsAliases(owner)`, `isAlias(id)`).
+
+```cpp
+auto menu = root.branch("menu");
+menu.allowAliases();
+
+ExportsView view = root.exports();
+view.addAlias(menu.id(), "dt", "/Universe/settings/dt");
+const Lattice::Value step{int64_t(5)};
+view.addAlias(menu.id(), "step5", "/Universe/advance", std::span{&step, 1});
+```
+
+* Прокси-экспорт прозрачно форвардит `value`/`set`/`invoke`/`rules`/`unit`/`locked`/`rangeOverride` на цель:
+  параметры, действия и выборы выглядят как обычные экспорты узла `menu`.
+* `ExportLink::boundArgs` привязывает ведущие позиционные аргументы к действию (partial application:
+  при вызове сначала передаются `boundArgs`, а любые явно переданные аргументы дописываются после них).
+* Узел без `allowAliases()` отклоняет `addAlias` ошибкой `ParamError::Link` — опечатка в конфигурации
+  обычного узла не создаёт случайных экспортов.
+
 ## Проверки
 
 - `tests/SlotComposition_tests.cpp` — вывод API, снимки, retirement потребителей,
@@ -566,6 +592,7 @@ view.link(reload, "/Graphics/main/rebuild");            // действие: в�
 - `tests/NodeContext_tests.cpp` — низкоуровневые роли и разрешение scopes.
 - `tests/Service_tests.cpp` — сервис обычного объекта, idle/host, retirement и откат.
 - `tests/Table_tests.cpp` — `Table` без экспортов, `exportTable` в композиции, ячейки как значения (`cell`/`set`, `columns`/`rows`/`set`).
+- `tests/FileExports_tests.cpp` — самоэкспортируемые `exportFileVariants` и `exportFileSet` (динамические флажки, `path`/`paths`, уведомления `Follow`/`Remove`).
 - `tests/ExportLinks_tests.cpp` — ссылки параметров и действий, цепочка, круг, отказы, неоднозначное имя,
   оборванная ссылка, `follows`.
 - `tests/ParamRules_tests.cpp` — правила, отказы, свой сеттер, поток владельца, запись
@@ -654,13 +681,13 @@ viewport.addSlot<Controller>("controller");         // единственная 
 
 Ядро мыслит **пакетами** (каталогами с `package.toml` и/или библиотекой с `lattice_package`), а не отдельными `.so`:
 
-- **Обнаружение (`discover` / `rescan`)**: если в каталоге пакета есть `package.toml`, метаданные (`id`, `name`, `description`, `author`, `license`, `homepage`, `version`, `kernel_api`, `library`, `enabled`, `[dependencies]`) читаются без `dlopen`; пакет без `library` работает как data-only. При отсутствии `package.toml` метаданные читаются из `lattice_package` временным открытием библиотеки — неактивные и заблокированные пакеты не держат `.so` открытыми. Те же поля `description`, `author`, `license`, `homepage` опционально задаются и в `constinit Lattice::Package`.
+- **Обнаружение (`discover` / `rescan`)**: если в каталоге пакета есть `package.toml`, метаданные (`id`, `name`, `description`, `author`, `license`, `homepage`, `version`, `kernel_api`, `library`, `enabled`, `autoStart`, `[dependencies]`) читаются без `dlopen`; пакет без `library` работает как data-only. При отсутствии `package.toml` метаданные читаются из `lattice_package` временным открытием библиотеки — неактивные и заблокированные пакеты не держат `.so` открытыми. Те же поля `description`, `author`, `license`, `homepage`, а также `lifecycle` (`PackageLifecycle::Hot` / `PackageLifecycle::RestartRequired`) и `autoStart` (по умолчанию `true`) задаются в `constinit Lattice::Package`.
 - **Горячая загрузка и выгрузка (`enable` / `unload`)**:
   - `enable(id, recursive)` проверяет граф зависимостей и при `recursive = true` включает выключенные зависимости в топологическом порядке;
   - `unload(id, cascade, protectedHost)` проверяет обратные зависимости (`dependents`) и защиту активного `host`-сервиса, отправляет живые ветки пакета в retire, очищает слоты с его реализациями, удаляет его `Blueprints`, сбрасывает указатели хранения осиротевших типов и закрывает динамическую библиотеку (`dlclose`/`FreeLibrary`). Если ветки ещё не готовы к уничтожению или вызов идёт из `onMaintain`, выгрузка безопасно завершается в `NodeOps::maintain()` через `finishUnloads()`.
 - **Инспекция и системный узел `Packages`**:
   - `root.packages()` возвращает read-only `PackagesView` (`list()`, `info(id)`, `dependents(id)`).
-  - `Runtime` публикует под `Root` узел `Packages` (`PackageHost`) с действиями `list`, `info`, `rescan`, `enable`, `disable` и дочерними узлами `Package:<id>` (статус живости, действие `info` и параметр `enabled`). Поскольку `enabled` — обычный параметр дерева, состояние пакетов участвует в стандартных слоях конфигурации (`config/` → `user/runtime.yaml` → экспорт в TOML) без отдельного механизма хранения. Ветки в дереве по-прежнему создаются и удаляются глобальными `add` / `del` (`add` на корне автоматически вызывает `load` и запускает сервис ветки, `del` защищает активный `host`-сервис).
+  - `Runtime` публикует под `Root` узел `Packages` (`PackageHost`, `FileSet`) с действиями `list`, `info`, `rescan`, `enable`, `disable`, агрегированным статусом живости, параметром `paths` и плоскими `bool`-параметрами `<id>` прямо на `Packages` (участвуют в стандартных слоях `config/Startup.toml` → `user/runtime.yaml` → экспорт в TOML без отдельного механизма хранения). Переключение `<id>` вызывает `enable`/`unload` или отмечает необходимость перезапуска при `lifecycle == PackageLifecycle::RestartRequired`; пакеты с `autoStart = true` автоматически запускают безымянную ветку при загрузке, а пакеты с `autoStart = false` создают именованные ветки из явных секций конфигурации или глобальными `add` / `del` (`del` защищает активный `host`-сервис).
 
 ```cpp
 auto view = root.packages();

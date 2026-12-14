@@ -128,7 +128,9 @@ struct PackageManifest {
   std::filesystem::path libraryFile;
   PackageLifecycle lifecycle = PackageLifecycle::Hot;
   bool hasComposition = false;
-  bool defaultEnabled = true;
+  bool autoStart = true;
+  bool defaultEnabled = false;
+  bool explicitDisabled = false;
   bool fromManifestFile = false;
 };
 
@@ -187,14 +189,14 @@ struct PackageCandidate {
   /// Root directory of the package.
   std::filesystem::path path;
   PackageManifest manifest;
-  LoadStatus status = LoadStatus::NonChecked;
+  LoadStatus status = LoadStatus::Disabled;
   DynamicLibrary *library = nullptr;
   std::vector<std::string> providedAPIs;
 
   /// Resolved native library path (empty for data-only packages).
   std::filesystem::path libraryPath;
   PackageDiagnostic diagnostic;
-  bool enabled = true;
+  bool enabled = false;
   bool closeLibraryOnUnload = false;
   BlueprintId compositionBlueprint = InvalidBlueprintId;
   std::vector<BlueprintId> implementationBlueprints;
