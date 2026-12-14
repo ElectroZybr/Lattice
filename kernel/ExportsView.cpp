@@ -107,6 +107,39 @@ const Lattice::ExportLink *ExportsView::link(Lattice::ExportId id) const {
   return nodeSystem_->exports.link(id);
 }
 
+bool ExportsView::allowsAliases(Lattice::NodeId owner) const noexcept {
+  return nodeSystem_ && nodeSystem_->exports.allowsAliases(owner);
+}
+
+bool ExportsView::isAlias(Lattice::ExportId id) const noexcept {
+  return nodeSystem_ && nodeSystem_->exports.isAlias(id);
+}
+
+Lattice::ParamResult
+ExportsView::addAlias(Lattice::NodeId owner, std::string_view name,
+                      std::string_view targetPath,
+                      std::span<const Lattice::Value> boundArgs) const {
+  if (!nodeSystem_)
+    return Lattice::reject(Lattice::ParamError::Link, "no runtime");
+  std::vector<std::string> candidates;
+  int8_t component = -1;
+  const Lattice::ExportId target =
+      findLinked(owner, targetPath, candidates, component);
+  if (!candidates.empty())
+    return Lattice::reject(
+        Lattice::ParamError::Link,
+        std::format("'{}' is ambiguous from '{}': choose a path", targetPath,
+                    name),
+        0, 0, std::move(candidates));
+  return nodeSystem_->exports.addAlias(owner, name, target, targetPath,
+                                       boundArgs, component);
+}
+
+void ExportsView::removeAlias(Lattice::ExportId id) const {
+  if (nodeSystem_)
+    nodeSystem_->exports.removeAlias(id);
+}
+
 std::vector<Lattice::PendingChoice> ExportsView::pending() const {
   return nodeSystem_->choices.pending();
 }

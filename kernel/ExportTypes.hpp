@@ -132,6 +132,8 @@ struct Export {
   bool awaiting = false;
   /// Soft guard: not intended for casual editing (unlockable via setLocked).
   bool locked = false;
+  /// Dynamic proxy export forwarding to `ExportLink::target` (owns no slot).
+  bool alias = false;
   /// Opaque unit identifier (0 = unitless); interpretation lives outside the
   /// kernel.
   uint16_t unit = 0;
@@ -157,6 +159,7 @@ struct ExportLink {
   ExportId target = InvalidExportId;
   std::string name;
   int8_t component = -1; // -1 = whole value, 0..3 = .x/.y/.z/.w
+  std::vector<Value> boundArgs;
 };
 
 struct ResolvedExport {

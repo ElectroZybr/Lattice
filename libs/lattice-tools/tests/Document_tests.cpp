@@ -1,5 +1,6 @@
 #include <lattice-test/Tests.hpp>
 #include <lattice-tools/Document.hpp>
+#include <lattice-tools/FileSet.hpp>
 #include <lattice-tools/FileVariants.hpp>
 
 #include <stdexcept>
@@ -33,7 +34,8 @@ public:
 } // namespace
 
 TEST(Document_DocumentIOAndFileVariants, Fixture,
-     "Document, DocumentIO and FileVariants contracts work header-only") {
+     "Document, DocumentIO, FileVariants and FileSet contracts work "
+     "header-only") {
   Document doc{
       Object{{"binds", Object{{"fire", Value{std::string("Space")}}}}}};
   doc.locations.emplace("binds.fire", "2:1");
@@ -47,8 +49,8 @@ TEST(Document_DocumentIOAndFileVariants, Fixture,
   contract.write("binds.toml", doc);
   REQUIRE(contract.read("binds.toml").section("binds") != nullptr);
 
+  int variantChanges = 0;
   FileVariants variants{
-      "style",
       {".css"},
       [](const std::filesystem::path &p) -> ParamResult {
         if (p.filename() == "bad.css")
@@ -56,13 +58,61 @@ TEST(Document_DocumentIOAndFileVariants, Fixture,
         return {};
       },
       {.capture = [&] { return doc; }, .changes = [] { return int64_t{3}; }}};
+  variants.onChanged([&] { ++variantChanges; });
+  variants.setSources({{"bad", "bad.css"}, {"theme", "theme.css"}});
   REQUIRE(variants.editable());
   REQUIRE(variants.changes() == 3);
   REQUIRE(variants.capture().section("binds") != nullptr);
-  REQUIRE(!variants.select("bad.css"));
+  REQUIRE((variants.options() == std::vector<std::string>{"bad", "theme"}));
+  REQUIRE(!variants.choose("bad"));
   REQUIRE(variants.selected().empty());
-  REQUIRE(variants.select("theme.css"));
+  REQUIRE(variants.chosen().empty());
+  REQUIRE(variants.choose("theme"));
+  REQUIRE(variants.chosen() == "theme");
   REQUIRE(variants.selected() == "theme.css");
+  REQUIRE(variants.selectedPath() == "theme.css");
+  REQUIRE(variantChanges == 1);
+  variants.setDeferred(true);
+  REQUIRE(variants.choose("bad"));
+  REQUIRE(variants.chosen() == "bad");
+  REQUIRE(variants.selected() == "theme.css");
+  variants.setDeferred(false);
+
+  std::vector<std::pair<std::string, bool>> events;
+  int setChanges = 0;
+  int sourceSyncs = 0;
+  FileSet set{{".css"},
+              [&](const std::filesystem::path &p, bool enabled) -> ParamResult {
+                if (p.filename() == "broken.css")
+                  return reject(ParamError::Invalid, "bad snippet");
+                events.emplace_back(p.generic_string(), enabled);
+                return {};
+              }};
+  set.onChanged([&] { ++setChanges; });
+  set.onSourcesChanged([&] { ++sourceSyncs; });
+  set.setSources(
+      {{"alpha", "alpha.css"}, {"beta", "beta.css"}, {"broken", "broken.css"}});
+  REQUIRE(sourceSyncs == 1);
+  REQUIRE(!set.setEnabled("broken", true));
+  REQUIRE(!set.setEnabled("missing", true));
+  REQUIRE(set.setEnabled("alpha", true));
+  REQUIRE(set.setEnabled("beta", true));
+  REQUIRE(setChanges == 2);
+  REQUIRE((set.selected() ==
+           std::vector<std::filesystem::path>{"alpha.css", "beta.css"}));
+
+  // Refreshing sources keeps enabled state for surviving keys and notifies on
+  // removed enabled keys.
+  set.setSources({{"alpha", "user/alpha.css"}, {"gamma", "gamma.css"}});
+  REQUIRE(sourceSyncs == 2);
+  REQUIRE(setChanges == 3);
+  REQUIRE(
+      (set.selected() == std::vector<std::filesystem::path>{"user/alpha.css"}));
+  REQUIRE((events == std::vector<std::pair<std::string, bool>>{
+                         {"alpha.css", true},
+                         {"beta.css", true},
+                         {"beta.css", false},
+                         {"user/alpha.css", true}}));
 }
 
 } // namespace Lattice

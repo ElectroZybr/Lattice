@@ -48,6 +48,10 @@ LT_API void *resolveHandleRaw(NodeSystem &runtime, NodeId id,
 LT_API void retainDependency(NodeSystem &runtime, NodeId consumer,
                              NodeId target);
 LT_API bool recordingMutations(NodeSystem &runtime) noexcept;
+LT_API bool nodeActive(NodeSystem &runtime, NodeId id,
+                       uint64_t generation) noexcept;
+LT_API void notifyDerived(NodeSystem &runtime, ExportId id);
+LT_API void dropExport(NodeSystem &runtime, ExportId id);
 } // namespace detail
 namespace Meta {
 struct Access;

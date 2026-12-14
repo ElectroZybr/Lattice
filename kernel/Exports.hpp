@@ -185,22 +185,66 @@ inline int8_t parseComponentSuffix(std::string_view &name) noexcept {
   }
 }
 
+inline bool extractComponent(const Value &raw, int8_t component, Value &out,
+                             std::string &reason) {
+  if (raw.is<glm::vec2>() && component < 2)
+    out = Value{static_cast<double>(raw.get<glm::vec2>()[component])};
+  else if (raw.is<glm::vec3>() && component < 3)
+    out = Value{static_cast<double>(raw.get<glm::vec3>()[component])};
+  else if (raw.is<glm::vec4>() && component < 4)
+    out = Value{static_cast<double>(raw.get<glm::vec4>()[component])};
+  else {
+    reason = std::format("{} has no component '.{}'", valueKind(raw),
+                         "xyzw"[component]);
+    return false;
+  }
+  return true;
+}
+
+inline ParamResult replaceComponent(const Value &vecVal, int8_t component,
+                                    const Value &scalar, Value &out) {
+  double num = 0.0;
+  if (scalar.is<double>())
+    num = scalar.get<double>();
+  else if (scalar.is<int64_t>())
+    num = static_cast<double>(scalar.get<int64_t>());
+  else
+    return typeMismatch<double>(scalar);
+  if (!std::isfinite(num))
+    return reject(ParamError::Type, "expected finite number");
+  const float f = static_cast<float>(num);
+  if (vecVal.is<glm::vec2>() && component >= 0 && component < 2) {
+    auto v = vecVal.get<glm::vec2>();
+    v[component] = f;
+    out = Value{v};
+    return {};
+  }
+  if (vecVal.is<glm::vec3>() && component >= 0 && component < 3) {
+    auto v = vecVal.get<glm::vec3>();
+    v[component] = f;
+    out = Value{v};
+    return {};
+  }
+  if (vecVal.is<glm::vec4>() && component >= 0 && component < 4) {
+    auto v = vecVal.get<glm::vec4>();
+    v[component] = f;
+    out = Value{v};
+    return {};
+  }
+  return reject(ParamError::Type,
+                std::format("{} has no component '.{}'", valueKind(vecVal),
+                            component >= 0 && component < 4
+                                ? std::string_view(&"xyzw"[component], 1)
+                                : std::string_view{"?"}));
+}
+
 inline bool coerceLinkValue(const Value &raw, int8_t component,
                             size_t destIndex, Value &out, std::string &reason) {
   Value extracted;
   const Value *src = &raw;
   if (component >= 0) {
-    if (raw.is<glm::vec2>() && component < 2)
-      extracted = Value{static_cast<double>(raw.get<glm::vec2>()[component])};
-    else if (raw.is<glm::vec3>() && component < 3)
-      extracted = Value{static_cast<double>(raw.get<glm::vec3>()[component])};
-    else if (raw.is<glm::vec4>() && component < 4)
-      extracted = Value{static_cast<double>(raw.get<glm::vec4>()[component])};
-    else {
-      reason = std::format("{} has no component '.{}'", valueKind(raw),
-                           "xyzw"[component]);
+    if (!extractComponent(raw, component, extracted, reason))
       return false;
-    }
     src = &extracted;
   }
 
@@ -561,9 +605,12 @@ class Exports {
     /// A linked action's own call, back when the link ends: its slot calls the
     /// target meanwhile.
     std::function<void(ActionContext &, std::span<const Value>)> own;
+    Exports *host = nullptr;
+    ExportId self = InvalidExportId;
   };
   std::unordered_map<ExportId, Links> links_;
   std::vector<ExportId> brokenLinks_;
+  std::unordered_set<NodeId> aliasOwners_;
   struct WatchedParam {
     ExportId id = InvalidExportId;
     const Revision *revision = nullptr;
@@ -697,7 +744,23 @@ class Exports {
   }
 
   Value safeValue(ExportId id) const {
-    if (!live(id) || exports_[id].kind != ExportKind::Param)
+    if (!live(id))
+      return {};
+    if (exports_[id].alias) [[unlikely]] {
+      const auto [t, comp] = resolveAliasTarget(id);
+      if (t == InvalidExportId)
+        return {};
+      Value raw = safeValue(t);
+      if (comp >= 0) {
+        Value extracted;
+        std::string reason;
+        return detail::extractComponent(raw, comp, extracted, reason)
+                   ? extracted
+                   : Value{};
+      }
+      return raw;
+    }
+    if (exports_[id].kind != ExportKind::Param)
       return {};
     const Param &param = params_[exports_[id].slot];
     return param.get ? param.get(param.object) : Value{};
@@ -876,6 +939,10 @@ public:
 
   /// Rules of a param for tools; empty when it has none.
   ParamRules rules(ExportId id) const {
+    if (id < exports_.size() && exports_[id].alias) [[unlikely]] {
+      const ExportId t = resolveAlias(id);
+      return t != InvalidExportId ? rules(t) : ParamRules{};
+    }
     const auto it = states_.find(id);
     ParamRules result =
         it == states_.end() ? ParamRules{} : it->second->rules();
@@ -913,7 +980,13 @@ public:
 
   /// Opaque unit id attached to an export (0 = unitless).
   uint16_t unit(ExportId id) const noexcept {
-    return live(id) ? exports_[id].unit : uint16_t{0};
+    if (!live(id))
+      return uint16_t{0};
+    if (exports_[id].alias) [[unlikely]] {
+      const ExportId t = resolveAlias(id);
+      return t != InvalidExportId ? unit(t) : uint16_t{0};
+    }
+    return exports_[id].unit;
   }
 
   /// Attach an opaque unit id to an export during composition.
@@ -930,7 +1003,13 @@ public:
 
   /// Whether an export (param or action) is marked locked as a soft guard.
   bool locked(ExportId id) const noexcept {
-    return live(id) && exports_[id].locked;
+    if (!live(id))
+      return false;
+    if (exports_[id].alias) [[unlikely]] {
+      const ExportId t = resolveAlias(id);
+      return t != InvalidExportId && locked(t);
+    }
+    return exports_[id].locked;
   }
 
   /// Set initial locked state during composition (without notifying observers).
@@ -943,6 +1022,11 @@ public:
   ParamResult setLocked(ExportId id, bool value) {
     if (!live(id))
       return reject(ParamError::Invalid, std::format("no export #{}", id));
+    if (exports_[id].alias) [[unlikely]] {
+      const ExportId t = resolveAlias(id);
+      return t == InvalidExportId ? refuseLink("broken alias")
+                                  : setLocked(t, value);
+    }
     if (exports_[id].locked == value)
       return {};
     exports_[id].locked = value;
@@ -951,13 +1035,25 @@ public:
   }
 
   std::optional<ParamRange> rangeOverride(ExportId id) const {
+    if (id < exports_.size() && exports_[id].alias) [[unlikely]] {
+      const ExportId t = resolveAlias(id);
+      return t != InvalidExportId ? rangeOverride(t) : std::nullopt;
+    }
     const auto it = states_.find(id);
     return it == states_.end() ? std::nullopt : it->second->rangeOverride();
   }
 
   ParamResult changeRange(ExportId id, const std::optional<ParamRange> &range,
                           const std::optional<Value> &value = {}) {
-    if (!live(id) || exports_[id].kind != ExportKind::Param)
+    if (!live(id))
+      return reject(ParamError::Type,
+                    "range requires an active numeric parameter");
+    if (exports_[id].alias) [[unlikely]] {
+      const ExportId t = resolveAlias(id);
+      return t == InvalidExportId ? refuseLink("broken alias")
+                                  : changeRange(t, range, value);
+    }
+    if (exports_[id].kind != ExportKind::Param)
       return reject(ParamError::Type,
                     "range requires an active numeric parameter");
     const bool record = recording_;
@@ -1074,7 +1170,124 @@ public:
     return id < exports_.size() ? &exports_[id] : nullptr;
   }
 
+  void allowAliases(NodeId owner) { aliasOwners_.insert(owner); }
+  bool allowsAliases(NodeId owner) const noexcept {
+    return aliasOwners_.contains(owner);
+  }
+  bool isAlias(ExportId id) const noexcept {
+    return live(id) && exports_[id].alias;
+  }
+
+  std::pair<ExportId, int8_t> resolveAliasTarget(ExportId id) const noexcept {
+    int8_t component = -1;
+    for (size_t hops = 0;
+         id < exports_.size() && exports_[id].alias && hops < 32; ++hops) {
+      const auto it = links_.find(id);
+      if (it == links_.end() || it->second.link.target == InvalidExportId)
+        return {InvalidExportId, -1};
+      if (component < 0 && it->second.link.component >= 0)
+        component = it->second.link.component;
+      id = it->second.link.target;
+    }
+    if (!live(id) || exports_[id].alias)
+      return {InvalidExportId, -1};
+    return {id, component};
+  }
+
+  ExportId resolveAlias(ExportId id) const noexcept {
+    return resolveAliasTarget(id).first;
+  }
+
+  /// Create or retarget a dynamic proxy export on a node that declared
+  /// `allowAliases(owner)`. Owns no slot in `params_`/`actions_`.
+  ParamResult addAlias(NodeId owner, std::string_view name, ExportId target,
+                       std::string_view targetName,
+                       std::span<const Value> boundArgs = {},
+                       int8_t component = -1) {
+    if (!allowsAliases(owner))
+      return refuseLink(
+          std::format("node #{} does not allow dynamic aliases", owner));
+    ExportId existing = find(owner, name);
+    if (existing != InvalidExportId && !exports_[existing].alias)
+      return refuseLink(
+          std::format("'{}' is already a non-alias export", name));
+
+    const bool targetLive = target != InvalidExportId && live(target);
+    ExportKind targetKind = ExportKind::Param;
+    if (targetLive) {
+      if (existing != InvalidExportId) {
+        for (ExportId at = target; at != InvalidExportId; at = targetOf(at))
+          if (at == existing)
+            return refuseLink(std::format("'{}' would follow itself", name));
+      }
+      const ExportId resolved =
+          exports_[target].alias ? resolveAlias(target) : target;
+      targetKind = resolved != InvalidExportId ? exports_[resolved].kind
+                                               : exports_[target].kind;
+      if (component >= 0 && targetKind != ExportKind::Param)
+        return refuseLink("component alias requires a parameter");
+    }
+
+    ExportId id = existing;
+    if (id != InvalidExportId) {
+      detach(id);
+    } else {
+      claim(owner, name);
+      id = record(owner, name, ExportKind::Param, 0);
+      exports_[id].alias = true;
+    }
+    exports_[id].linked = true;
+    std::vector<Value> bound(boundArgs.begin(), boundArgs.end());
+    if (!targetLive) {
+      links_[id].own = {};
+      links_[id].link = {InvalidExportId, std::string(targetName), component,
+                         std::move(bound)};
+      if (std::ranges::find(brokenLinks_, id) == brokenLinks_.end())
+        brokenLinks_.push_back(id);
+      return refuseLink(std::format("no export '{}'", targetName));
+    }
+    exports_[id].kind = targetKind;
+    auto &entryLinks = links_[id];
+    entryLinks.link = {target,
+                       std::string(targetName.empty()
+                                       ? std::string_view{exports_[target].name}
+                                       : targetName),
+                       component, std::move(bound)};
+    if (targetKind == ExportKind::Action)
+      entryLinks.own = [this, id](ActionContext &context,
+                                  std::span<const Value> arguments) {
+        invoke(id, context, arguments);
+      };
+    else
+      entryLinks.own = {};
+    links_[target].followers.push_back(id);
+    exports_[target].linked = true;
+    std::erase(brokenLinks_, id);
+    if (exports_[id].kind == ExportKind::Param)
+      notify(id, ParamChange::Link);
+    return {};
+  }
+
+  void removeAlias(ExportId id) {
+    if (isAlias(id))
+      drop(id);
+  }
+
   Value value(ExportId id) const {
+    if (id < exports_.size() && exports_[id].alias) [[unlikely]] {
+      const auto [t, comp] = resolveAliasTarget(id);
+      if (t == InvalidExportId)
+        throw Exception<Exports>("Alias #{} target is missing", id);
+      Value raw = value(t);
+      if (comp >= 0) {
+        Value extracted;
+        std::string reason;
+        if (!detail::extractComponent(raw, comp, extracted, reason))
+          throw Exception<Exports>("Alias #{}: {}", id, reason);
+        return extracted;
+      }
+      return raw;
+    }
     if (id >= exports_.size() || exports_[id].kind != ExportKind::Param ||
         !params_[exports_[id].slot].get)
       throw Exception<Exports>("Export #{} is not readable", id);
@@ -1090,6 +1303,8 @@ public:
   /// accepted.
   [[gnu::no_stack_protector]] LATTICE_ALWAYS_INLINE ParamResult
   set(ExportId id, const Value &value) {
+    if (id < exports_.size() && exports_[id].alias) [[unlikely]]
+      return setAlias(id, value);
     const Param &param = writable(id);
     if (recording_) [[unlikely]]
       return setRecorded(id, value);
@@ -1113,6 +1328,20 @@ public:
   /// any existing link, pushes to followers, and notifies ParamChange::Override
   /// without emitting Set or ParamMutation.
   [[gnu::cold]] ParamResult overrideValue(ExportId id, const Value &value) {
+    if (id < exports_.size() && exports_[id].alias) [[unlikely]] {
+      const auto [t, comp] = resolveAliasTarget(id);
+      if (t == InvalidExportId)
+        return refuseLink("broken alias");
+      if (comp >= 0) {
+        Value updated;
+        if (auto res =
+                detail::replaceComponent(safeValue(t), comp, value, updated);
+            !res)
+          return res;
+        return overrideValue(t, updated);
+      }
+      return overrideValue(t, value);
+    }
     const Param &param = writable(id);
     ParamResult result = param.set(param.object, value);
     if (!result || !live(id))
@@ -1128,6 +1357,34 @@ public:
 
   void invoke(ExportId id, ActionContext &context,
               std::span<const Value> arguments = {}) {
+    if (id < exports_.size() && exports_[id].alias) [[unlikely]] {
+      std::vector<ExportId> chain;
+      ExportId cur = id;
+      for (size_t hops = 0;
+           cur < exports_.size() && exports_[cur].alias && hops < 32; ++hops) {
+        const auto it = links_.find(cur);
+        if (it == links_.end() || it->second.link.target == InvalidExportId)
+          throw Exception<Exports>("Alias #{} target is missing", id);
+        chain.push_back(cur);
+        cur = it->second.link.target;
+      }
+      if (!live(cur) || exports_[cur].alias)
+        throw Exception<Exports>("Alias #{} target is missing", id);
+      std::vector<Value> merged;
+      for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        if (const auto lit = links_.find(*it); lit != links_.end()) {
+          const auto &bound = lit->second.link.boundArgs;
+          merged.insert(merged.end(), bound.begin(), bound.end());
+        }
+      }
+      if (!merged.empty()) {
+        merged.insert(merged.end(), arguments.begin(), arguments.end());
+        invoke(cur, context, merged);
+        return;
+      }
+      invoke(cur, context, arguments);
+      return;
+    }
     if (id >= exports_.size() || exports_[id].kind != ExportKind::Action ||
         !actions_[exports_[id].slot].invoke)
       throw Exception<Exports>("Export #{} is not callable", id);
@@ -1167,6 +1424,20 @@ public:
     watched_.push_back({id, &revision, initial});
   }
 
+  /// Notify observers and followers of a derived/read-only param whose backing
+  /// state changed.
+  void notifyDerived(ExportId id) {
+    if (!live(id) || exports_[id].kind != ExportKind::Param)
+      return;
+    const bool linked = exports_[id].linked;
+    if (!linked && observers_.empty())
+      return;
+    const Value current = value(id);
+    notify(id, ParamChange::Follow);
+    if (linked && live(id))
+      push(id, current);
+  }
+
   /// Drain watched Revisions on the host thread, notifying observers and
   /// pushing updated values to any followers. Fast no-op when nothing changed.
   void flushChanged() {
@@ -1181,17 +1452,8 @@ public:
           batch.push_back(entry.id);
       }
     }
-    for (const ExportId id : batch) {
-      if (!live(id) || exports_[id].kind != ExportKind::Param)
-        continue;
-      const bool linked = exports_[id].linked;
-      if (!linked && observers_.empty())
-        continue;
-      const Value current = value(id);
-      notify(id, ParamChange::Follow);
-      if (linked && live(id))
-        push(id, current);
-    }
+    for (const ExportId id : batch)
+      notifyDerived(id);
   }
 
   bool hasBrokenLinks() const noexcept { return !brokenLinks_.empty(); }
@@ -1225,6 +1487,8 @@ public:
   /// updates followers and observers with `ParamChange::Follow`.
   ParamResult reconnect(ExportId from, ExportId to, std::string_view name = {},
                         int8_t component = -1) {
+    if (live(from) && exports_[from].alias)
+      return reconnectAlias(from, to, name, component);
     ParamResult result = connect(from, to, name, false, nullptr, component);
     if (result && live(from) && exports_[from].kind == ExportKind::Param)
       notify(from, ParamChange::Follow);
@@ -1234,7 +1498,7 @@ public:
   /// End the link of `id`, keeping the value it has: Set to observers, the
   /// value is its own now.
   void unlink(ExportId id) {
-    if (id >= exports_.size() || !exports_[id].linked)
+    if (id >= exports_.size() || !exports_[id].linked || exports_[id].alias)
       return;
     const bool record = recording_ && exports_[id].kind == ExportKind::Param &&
                         link(id) != nullptr;
@@ -1279,6 +1543,64 @@ public:
 
   ResolvedExport resolve(ExportId id) {
     const auto &entry = exports_.at(id);
+    if (entry.alias) [[unlikely]] {
+      const auto [t, comp] = resolveAliasTarget(id);
+      if (t == InvalidExportId)
+        return {};
+      if (exports_[t].kind == ExportKind::Param && comp >= 0) {
+        auto &linkState = links_[id];
+        linkState.host = this;
+        linkState.self = id;
+        return {.id = id,
+                .object = &linkState,
+                .get = [](const void *object) -> Value {
+                  const auto *l = static_cast<const Links *>(object);
+                  return l->host->value(l->self);
+                },
+                .set = [](void *object, const Value &v) -> ParamResult {
+                  auto *l = static_cast<Links *>(object);
+                  return l->host->set(l->self, v);
+                }};
+      }
+      auto resolved = resolve(t);
+      resolved.id = id;
+      if (exports_[t].kind == ExportKind::Action) {
+        size_t boundCount = 0;
+        for (ExportId cur = id; cur < exports_.size() && exports_[cur].alias;) {
+          const auto lit = links_.find(cur);
+          if (lit == links_.end())
+            break;
+          boundCount += lit->second.link.boundArgs.size();
+          cur = lit->second.link.target;
+        }
+        if (boundCount > 0) {
+          auto &linkState = links_[id];
+          if (!linkState.own)
+            linkState.own = [this, id](ActionContext &context,
+                                       std::span<const Value> arguments) {
+              invoke(id, context, arguments);
+            };
+          resolved.object = &linkState;
+          resolved.invoke = [](void *object, ActionContext &context,
+                               std::span<const Value> arguments) {
+            auto callback = static_cast<Links *>(object)->own;
+            if (callback)
+              callback(context, arguments);
+          };
+          const size_t trimmed =
+              std::min(boundCount, resolved.argumentTypes.size());
+          resolved.argumentTypes = resolved.argumentTypes.subspan(trimmed);
+          const size_t trimmedNames =
+              std::min(boundCount, resolved.argumentNames.size());
+          resolved.argumentNames = resolved.argumentNames.subspan(trimmedNames);
+          resolved.requiredArguments =
+              resolved.requiredArguments > boundCount
+                  ? resolved.requiredArguments - boundCount
+                  : 0;
+        }
+      }
+      return resolved;
+    }
 
     if (entry.kind == ExportKind::Param) {
       const auto &param = params_[entry.slot];
@@ -1315,13 +1637,16 @@ public:
     std::erase_if(watched_,
                   [id](const WatchedParam &entry) { return entry.id == id; });
     const bool parameter = exports_[id].kind == ExportKind::Param;
+    const bool isAliasExport = exports_[id].alias;
     if (exports_[id].linked)
       forget(id);
     exports_[id].owner = InvalidNodeId;
-    if (parameter)
-      params_[exports_[id].slot] = {};
-    else
-      actions_[exports_[id].slot] = {};
+    if (!isAliasExport) {
+      if (parameter)
+        params_[exports_[id].slot] = {};
+      else
+        actions_[exports_[id].slot] = {};
+    }
     states_.erase(id);
     awaiting_.erase(id);
     if (parameter)
@@ -1330,6 +1655,7 @@ public:
 
   void remove(NodeId owner) {
     settle(owner);
+    aliasOwners_.erase(owner);
     if (!index_.empty())
       for (auto &entry : index_)
         if (entry != EmptySlot && entry != RemovedSlot &&
@@ -1353,14 +1679,17 @@ public:
         continue;
 
       const bool parameter = exports_[id].kind == ExportKind::Param;
+      const bool isAliasExport = exports_[id].alias;
       awaiting_.erase(id);
       if (exports_[id].linked)
         forget(id);
       exports_[id].owner = InvalidNodeId;
-      if (parameter)
-        params_[exports_[id].slot] = {};
-      else
-        actions_[exports_[id].slot] = {};
+      if (!isAliasExport) {
+        if (parameter)
+          params_[exports_[id].slot] = {};
+        else
+          actions_[exports_[id].slot] = {};
+      }
       states_.erase(id);
       if (parameter)
         notify(id, ParamChange::Remove);
@@ -1394,7 +1723,7 @@ private:
 
   /// A linked action's own call is back in its slot (link ended or broke).
   void restore(ExportId id, Links &links) {
-    if (links.own)
+    if (links.own && !exports_[id].alias)
       actions_[exports_[id].slot].invoke = std::move(links.own);
     links.own = {};
   }
@@ -1428,6 +1757,22 @@ private:
       }
     tidy(id);
     return true;
+  }
+
+  [[gnu::cold, gnu::noinline]] ParamResult setAlias(ExportId id,
+                                                    const Value &value) {
+    const auto [t, comp] = resolveAliasTarget(id);
+    if (t == InvalidExportId)
+      return refuseLink("broken alias");
+    if (comp >= 0) {
+      Value updated;
+      if (auto res =
+              detail::replaceComponent(safeValue(t), comp, value, updated);
+          !res)
+        return res;
+      return set(t, updated);
+    }
+    return set(t, value);
   }
 
   /// A write of its own to a param that waited for an answer, is linked or
@@ -1484,6 +1829,21 @@ private:
     for (const ExportId follower : followers) {
       if (!live(follower))
         continue;
+      if (exports_[follower].alias) [[unlikely]] {
+        const Value *aliasVal = &value;
+        Value extracted;
+        if (const auto fit = links_.find(follower);
+            fit != links_.end() && fit->second.link.component >= 0) {
+          std::string reason;
+          if (!detail::extractComponent(value, fit->second.link.component,
+                                        extracted, reason))
+            continue;
+          aliasVal = &extracted;
+        }
+        notify(follower, ParamChange::Follow);
+        push(follower, *aliasVal);
+        continue;
+      }
       const auto fit = links_.find(follower);
       if (fit == links_.end())
         continue;
@@ -1534,12 +1894,54 @@ private:
     return it->second->changeRange(range, value);
   }
 
+  ParamResult reconnectAlias(ExportId from, ExportId to, std::string_view name,
+                             int8_t component) {
+    if (!live(to))
+      return refuseLink(std::format("no export #{}", to));
+    for (ExportId at = to; at != InvalidExportId; at = targetOf(at))
+      if (at == from)
+        return refuseLink(
+            std::format("'{}' would follow itself", exports_[from].name));
+    const ExportId resolved = exports_[to].alias ? resolveAlias(to) : to;
+    const ExportKind kind = resolved != InvalidExportId
+                                ? exports_[resolved].kind
+                                : exports_[to].kind;
+    if (component >= 0 && kind != ExportKind::Param)
+      return refuseLink("component alias requires a parameter");
+
+    auto &entryLinks = links_[from];
+    entryLinks.link.target = to;
+    entryLinks.link.component = component;
+    if (!name.empty())
+      entryLinks.link.name = std::string(name);
+    else if (entryLinks.link.name.empty())
+      entryLinks.link.name = exports_[to].name;
+    exports_[from].kind = kind;
+    if (kind == ExportKind::Action)
+      entryLinks.own = [this, from](ActionContext &context,
+                                    std::span<const Value> arguments) {
+        invoke(from, context, arguments);
+      };
+    else
+      entryLinks.own = {};
+    auto &followers = links_[to].followers;
+    if (std::ranges::find(followers, from) == followers.end())
+      followers.push_back(from);
+    exports_[from].linked = exports_[to].linked = true;
+    std::erase(brokenLinks_, from);
+    if (kind == ExportKind::Param)
+      notify(from, ParamChange::Follow);
+    return {};
+  }
+
   ParamResult connect(ExportId from, ExportId to, std::string_view name,
                       bool announce,
                       const std::optional<ParamRange> *range = nullptr,
                       int8_t component = -1) {
     if (!live(from) || !live(to))
       return refuseLink(std::format("no export #{}", live(from) ? to : from));
+    if (exports_[from].alias)
+      return refuseLink("cannot link an alias; use addAlias");
     const ExportKind kind = exports_[from].kind;
     const std::string sourceName = exports_[from].name;
     const std::string targetName = exports_[to].name;
@@ -1638,7 +2040,10 @@ private:
       if (const auto followed = links_.find(follower);
           followed != links_.end()) {
         followed->second.link.target = InvalidExportId;
-        restore(follower, followed->second);
+        if (!exports_[follower].alias)
+          restore(follower, followed->second);
+        else
+          notify(follower, ParamChange::Follow);
         if (exports_[follower].owner != exports_[id].owner) {
           // not when the node goes with its own links
           if (std::ranges::find(brokenLinks_, follower) == brokenLinks_.end())

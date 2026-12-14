@@ -97,6 +97,14 @@ public:
   /// nullptr.
   const Lattice::ExportLink *link(Lattice::ExportId id) const;
 
+  bool allowsAliases(Lattice::NodeId owner) const noexcept;
+  bool isAlias(Lattice::ExportId id) const noexcept;
+  Lattice::ParamResult
+  addAlias(Lattice::NodeId owner, std::string_view name,
+           std::string_view targetPath,
+           std::span<const Lattice::Value> boundArgs = {}) const;
+  void removeAlias(Lattice::ExportId id) const;
+
   /// Choices that pending branches wait for: write `param` to make one.
   std::vector<Lattice::PendingChoice> pending() const;
 

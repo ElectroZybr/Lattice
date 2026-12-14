@@ -322,6 +322,10 @@ public:
 
   void alias(std::string_view name, Lattice::ExportId target);
   void globalAlias(std::string_view name, Lattice::ExportId target);
+  void allowAliases();
+  Lattice::ParamResult addAlias(std::string_view name,
+                                std::string_view targetPath,
+                                std::span<const Lattice::Value> boundArgs = {});
 
   Lattice::TreeView tree() const;
   Lattice::StatusView statuses() const;

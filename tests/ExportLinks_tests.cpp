@@ -459,4 +459,151 @@ TEST(Pipeline_AfterRunHooks, RuntimeFixture,
   REQUIRE(hooks == 3);
 }
 
+TEST(ExportLinks_DynamicAliasParamAndAction, RuntimeFixture,
+     "Динамический alias-экспорт на узле с allowAliases проксирует параметры, "
+     "действия с boundArgs, отложенное связывание и безопасное удаление.") {
+  Palette palette;
+  int calledWith = 0;
+  auto root = fixture.build(fixture.root);
+  const ExportId bg = root.param("bg", palette.bg).unit("color");
+  root.action<int64_t>(
+      "step", [&](ActionContext &, int64_t n) { calledWith += int(n); }, {"n"});
+
+  auto menu = root.branch("menu");
+  ExportsView view{fixture.run_ctx.nodes};
+  // Node without allowAliases rejects dynamic alias creation.
+  REQUIRE(!view.addAlias(menu.id(), "bg", "/bg"));
+  menu.allowAliases();
+  REQUIRE(view.allowsAliases(menu.id()));
+
+  // Param alias: read, write, follow, rules/unit forwarding.
+  REQUIRE(menu.addAlias("theme_bg", "/bg"));
+  const ExportId bgAlias = view.find(menu.id(), "theme_bg");
+  REQUIRE(bgAlias != InvalidExportId);
+  REQUIRE(view.isAlias(bgAlias));
+  REQUIRE(view.value(bgAlias) &&
+          view.value(bgAlias)->get<std::string>() == "#1b1b1f");
+  REQUIRE(view.unitSymbol(bgAlias) == "color");
+  REQUIRE(view.set(view.resolveExport(bgAlias), Value{"#2e3440"}));
+  REQUIRE(palette.bg == "#2e3440");
+
+  int followCount = 0;
+  const auto tok = view.observeParameters([&](ExportId id, ParamChange ch) {
+    if (id == bgAlias && ch == ParamChange::Follow)
+      ++followCount;
+  });
+  REQUIRE(fixture.run_ctx.nodes.exports.set(bg, Value{"#112233"}));
+  REQUIRE(followCount == 1);
+  REQUIRE(view.value(bgAlias) &&
+          view.value(bgAlias)->get<std::string>() == "#112233");
+  view.unobserveParameters(tok);
+
+  // Action alias with boundArgs.
+  const std::array<Value, 1> bound{Value{int64_t{7}}};
+  REQUIRE(menu.addAlias("step7", "/step", bound));
+  const ExportId actAlias = view.find(menu.id(), "step7");
+  REQUIRE(actAlias != InvalidExportId);
+  REQUIRE(view.kind(actAlias) == ExportKind::Action);
+  ActionContext ctx{menu.id()};
+  view.invoke(actAlias, ctx);
+  REQUIRE(calledWith == 7);
+
+  // Pending alias before target exists, then retargeted once target appears.
+  REQUIRE(!menu.addAlias("late", "/lateTarget"));
+  const ExportId lateAlias = view.find(menu.id(), "late");
+  REQUIRE(lateAlias != InvalidExportId);
+  REQUIRE(view.link(lateAlias) &&
+          view.link(lateAlias)->target == InvalidExportId);
+  int64_t lateVal = 42;
+  root.param("lateTarget", lateVal);
+  REQUIRE(menu.addAlias("late", "/lateTarget"));
+  REQUIRE(view.value(lateAlias) && view.value(lateAlias)->get<int64_t>() == 42);
+
+  // Removing alias must not corrupt slot 0 (`bg`).
+  view.removeAlias(bgAlias);
+  REQUIRE(view.find(menu.id(), "theme_bg") == InvalidExportId);
+  REQUIRE(view.value(bg) && view.value(bg)->get<std::string>() == "#112233");
+}
+
+TEST(ExportLinks_AliasReconnectComponentAndResolve, RuntimeFixture,
+     "Отложенные alias на параметр и действие с boundArgs переподключаются в "
+     "maintain() без порчи slot 0; компонентный alias читает/пишет компоненту; "
+     "resolve() прокидывает boundArgs; цикл не создаёт висячий экспорт.") {
+  auto root = fixture.build(fixture.root);
+  double slot0Param = 12.5;
+  int slot0ActionCalls = 0;
+  const ExportId firstParam = root.param("firstParam", slot0Param);
+  const ExportId firstAction =
+      root.action("firstAction", [&] { ++slot0ActionCalls; });
+
+  auto menu = root.branch("menu");
+  menu.allowAliases();
+  ExportsView view{fixture.run_ctx.nodes};
+
+  // Pending param alias + pending action alias with boundArgs, reconnected via
+  // maintain().
+  REQUIRE(!menu.addAlias("lateParam", "/futureVal"));
+  const std::array<Value, 1> bound{Value{int64_t{9}}};
+  REQUIRE(!menu.addAlias("lateAct", "/futureAct", bound));
+  const ExportId lateParamId = view.find(menu.id(), "lateParam");
+  const ExportId lateActId = view.find(menu.id(), "lateAct");
+  REQUIRE(lateParamId != InvalidExportId);
+  REQUIRE(lateActId != InvalidExportId);
+
+  // Cycle attempt (`a -> b -> a` and `a -> a`) must be rejected cleanly.
+  REQUIRE(!menu.addAlias("cycA", "/futureCyc"));
+  const ExportId cycA = view.find(menu.id(), "cycA");
+  REQUIRE(cycA != InvalidExportId);
+  REQUIRE(menu.addAlias("cycB", "/menu/cycA"));
+  REQUIRE(!menu.addAlias("cycA", "/menu/cycB"));
+  REQUIRE(!menu.addAlias("cycA", "/menu/cycA"));
+  view.removeAlias(cycA);
+  view.removeAlias(view.find(menu.id(), "cycB"));
+
+  int64_t futureVal = 77;
+  int futureActSum = 0;
+  root.param("futureVal", futureVal);
+  root.action<int64_t, int64_t>("futureAct",
+                                [&](ActionContext &, int64_t a, int64_t b) {
+                                  futureActSum += int(a * 10 + b);
+                                },
+                                {"a", "b"});
+
+  fixture.run_ctx.nodes.ops.maintain();
+
+  // slot 0 param and action must be untouched!
+  REQUIRE(slot0Param == 12.5);
+  REQUIRE(slot0ActionCalls == 0);
+  REQUIRE(view.value(firstParam)->get<double>() == 12.5);
+  ActionContext firstCtx{fixture.root};
+  view.invoke(firstAction, firstCtx);
+  REQUIRE(slot0ActionCalls == 1);
+
+  // Reconnected param & action aliases work, including ResolvedExport::invoke.
+  REQUIRE(view.value(lateParamId) &&
+          view.value(lateParamId)->get<int64_t>() == 77);
+  REQUIRE(view.kind(lateActId) == ExportKind::Action);
+  auto resolved = fixture.run_ctx.nodes.exports.resolve(lateActId);
+  REQUIRE(resolved);
+  REQUIRE(resolved.requiredArguments == 1);
+  REQUIRE(resolved.argumentNames.size() == 1);
+  REQUIRE(resolved.argumentNames[0] == "b");
+  const Value extraArg{int64_t{4}};
+  ActionContext actCtx{menu.id()};
+  resolved.invoke(resolved.object, actCtx, std::span{&extraArg, 1});
+  REQUIRE(futureActSum == 94);
+
+  // Component alias reads and writes .y of a glm::vec3.
+  glm::vec3 pos{1.0f, 2.0f, 3.0f};
+  root.param("pos", pos);
+  REQUIRE(menu.addAlias("posY", "/pos.y"));
+  const ExportId posY = view.find(menu.id(), "posY");
+  REQUIRE(posY != InvalidExportId);
+  REQUIRE(view.value(posY) && view.value(posY)->get<double>() == 2.0);
+  REQUIRE(view.set(view.resolveExport(posY), Value{8.5}));
+  REQUIRE(pos.x == 1.0f);
+  REQUIRE(pos.y == 8.5f);
+  REQUIRE(pos.z == 3.0f);
+}
+
 } // namespace Lattice

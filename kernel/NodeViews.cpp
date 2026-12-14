@@ -123,6 +123,18 @@ bool recordingMutations(NodeSystem &runtime) noexcept {
   return runtime.mutations.recording();
 }
 
+bool nodeActive(NodeSystem &runtime, NodeId id, uint64_t generation) noexcept {
+  const auto *node = runtime.registry.get(id);
+  return node && node->state == NodeState::Active &&
+         runtime.registry.generation(id) == generation;
+}
+
+void notifyDerived(NodeSystem &runtime, ExportId id) {
+  runtime.exports.notifyDerived(id);
+}
+
+void dropExport(NodeSystem &runtime, ExportId id) { runtime.exports.drop(id); }
+
 } // namespace detail
 
 SlotBase::SlotBase(NodeSystem &runtime, NodeId id)
@@ -664,6 +676,18 @@ void NodeBuild::globalAlias(std::string_view name, Lattice::ExportId target) {
   check();
   nodeSystem_.exports.alias(id_, name, target);
   registerGlobalExport(name);
+}
+
+void NodeBuild::allowAliases() {
+  check();
+  nodeSystem_.exports.allowAliases(id_);
+}
+
+Lattice::ParamResult
+NodeBuild::addAlias(std::string_view name, std::string_view targetPath,
+                    std::span<const Lattice::Value> boundArgs) {
+  check();
+  return ExportsView{nodeSystem_}.addAlias(id_, name, targetPath, boundArgs);
 }
 
 Lattice::TreeView NodeBuild::tree() const {
